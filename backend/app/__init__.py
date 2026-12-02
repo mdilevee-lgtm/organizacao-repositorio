@@ -1,0 +1,1 @@
+"""Aplicação MotionStudio-YT FastAPI."""

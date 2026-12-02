@@ -1,0 +1,34 @@
+# Secrets and local configuration
+.env
+.env.*
+*.env
+!.env.example
+
+# Python environments and cache
+.venv/
+__pycache__/
+*.py[cod]
+
+# Local databases and runtime logs
+data/
+*.sqlite3*
+logs/
+*.log
+
+# Backups and workstation-specific metadata
+backups/
+.manus/
+.manus-*.tmp
+**/.manus-*.tmp
+*.tmp
+**/*.bak*
+
+# Generated pipeline outputs: ignore by default; keep only reviewed fixtures and report
+/output/*
+!/output/test_fixtures/
+/output/test_fixtures/*
+!/output/test_fixtures/*.json
+!/output/local_batch/
+/output/local_batch/*
+!/output/local_batch/relatorio_estabilidade_scraper_20261202.md
+!/output/local_batch/scraper_load_test_20261202.json

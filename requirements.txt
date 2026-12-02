@@ -1,0 +1,2 @@
+-r agents/requirements.txt
+-r backend/requirements.txt

@@ -1,0 +1,8 @@
+openai>=1.55.0
+requests>=2.31.0
+beautifulsoup4>=4.12.0
+python-dotenv>=1.0.1
+pypdf>=5.0.0
+edge-tts>=7.2.0
+mutagen>=1.47.0
+Pillow>=10.0.0

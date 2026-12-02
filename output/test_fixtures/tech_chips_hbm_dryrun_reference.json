@@ -1,0 +1,52 @@
+{
+  "channel": "Tech & Chips",
+  "aspect_ratio": "9:16",
+  "project_title": "Como a HBM aproxima a memória da GPU",
+  "scenes": [
+    {
+      "scene_id": "tech_test_01",
+      "role": "hook",
+      "top_title": "POR QUE A GPU ESPERA?",
+      "bg_theme": "paper_dark_cyan_data",
+      "character_preset": "blocker_cutout_character",
+      "analogy_visual": "data_flow_queue_between_gpu_and_memory",
+      "narration": "Uma GPU pode fazer muitos cálculos, mas precisa receber dados da memória. Quando esse fluxo não acompanha, parte do chip fica esperando.",
+      "caption_highlights": [
+        "RECEBER DADOS",
+        "FLUXO NÃO ACOMPANHA",
+        "FICA ESPERANDO"
+      ],
+      "duration_sec": 7.5
+    },
+    {
+      "scene_id": "tech_test_02",
+      "role": "explanation",
+      "top_title": "HBM: MEMÓRIA EM CAMADAS",
+      "bg_theme": "paper_slate_cyan_flow",
+      "character_preset": "inspector_cutout_character",
+      "analogy_visual": "stacked_hbm_memory_near_processor",
+      "narration": "A memória HBM empilha chips de memória em camadas e fica próxima do processador. Isso encurta o caminho físico para os dados em sistemas que usam esse tipo de memória.",
+      "caption_highlights": [
+        "MEMÓRIA HBM",
+        "EM CAMADAS",
+        "CAMINHO FÍSICO"
+      ],
+      "duration_sec": 8.0
+    },
+    {
+      "scene_id": "tech_test_03",
+      "role": "payoff",
+      "top_title": "O GARGALO NÃO SOME SOZINHO",
+      "bg_theme": "paper_charcoal_amber_tip",
+      "character_preset": "guide_cutout_character",
+      "analogy_visual": "balanced_data_flow_between_memory_gpu_and_software",
+      "narration": "HBM pode ajudar em cargas que movem muitos dados, mas não resolve tudo sozinha. Processador, memória e software precisam funcionar como um sistema equilibrado.",
+      "caption_highlights": [
+        "MUITOS DADOS",
+        "NÃO RESOLVE TUDO SOZINHA",
+        "SISTEMA EQUILIBRADO"
+      ],
+      "duration_sec": 7.5
+    }
+  ]
+}

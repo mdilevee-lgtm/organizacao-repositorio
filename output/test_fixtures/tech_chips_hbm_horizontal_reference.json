@@ -1,0 +1,62 @@
+{
+  "channel": "Tech & Chips",
+  "aspect_ratio": "16:9",
+  "project_title": "Como a memória HBM funciona em aceleradores de IA",
+  "fontes": [
+    {
+      "titulo": "High-bandwidth memory (HBM) | Micron Technology Inc.",
+      "url": "https://www.micron.com/products/memory/hbm"
+    },
+    {
+      "titulo": "AMD Instinct™ MI300X Accelerators",
+      "url": "https://www.amd.com/en/products/accelerators/instinct/mi300/mi300x.html"
+    }
+  ],
+  "scenes": [
+    {
+      "scene_id": "short_01",
+      "role": "hook",
+      "top_title": "HBM EMPILHADA EM 3D",
+      "bg_theme": "paper_dark_amber_alert",
+      "character_preset": "blocker_cutout_character",
+      "analogy_visual": "stacked_hbm_memory_chip_with_tsv_microbump_connections",
+      "narration": "HBM é uma arquitetura de DRAM empilhada em 3D. A Micron descreve dies conectados por TSVs, ou through-silicon vias, que atravessam o silício, além de microbumps entre as camadas.",
+      "caption_highlights": [
+        "DRAM empilhada em 3D",
+        "through-silicon vias",
+        "microbumps"
+      ],
+      "duration_sec": 12.0
+    },
+    {
+      "scene_id": "short_02",
+      "role": "explanation",
+      "top_title": "INTERPOSER DE SILÍCIO",
+      "bg_theme": "paper_slate_cyan_flow",
+      "character_preset": "inspector_cutout_character",
+      "analogy_visual": "silicon_interposer_memory_connection_with_cpu_gpu",
+      "narration": "A Micron descreve a integração da HBM com um interposer de silício em um encapsulamento system-in-package, ou SiP. Assim, a memória fica próxima ao processador dentro do mesmo conjunto.",
+      "caption_highlights": [
+        "interposer de silício",
+        "system-in-package",
+        "SiP"
+      ],
+      "duration_sec": 13.0
+    },
+    {
+      "scene_id": "short_03",
+      "role": "payoff",
+      "top_title": "HBM3 NO MI300X",
+      "bg_theme": "paper_dark_amber_alert",
+      "character_preset": "alert_pointer_cutout_character",
+      "analogy_visual": "mi300x_hbm3_dedicated_memory_chip_specification",
+      "narration": "A ficha oficial do AMD Instinct MI300X lista memória HBM3 e 192 GB dedicados. É um exemplo específico de configuração; a capacidade não deve ser generalizada para todos os aceleradores de IA.",
+      "caption_highlights": [
+        "HBM3",
+        "192 GB dedicados",
+        "exemplo específico"
+      ],
+      "duration_sec": 15.0
+    }
+  ]
+}

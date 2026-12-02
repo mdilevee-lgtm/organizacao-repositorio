@@ -1,0 +1,3 @@
+# Dependências opcionais para importar gravações e gerar legendas com timestamps locais.
+av>=11,<17
+faster-whisper>=1.1.1,<2
