@@ -1,0 +1,101 @@
+{
+  "test": "scraper_light_synthetic_load",
+  "date": "2026-12-02",
+  "python": "3.12.10",
+  "external_network_used": false,
+  "model_calls": false,
+  "mock_setup": "Each session performs one RSS parse and two HTML extraction calls using mocked responses with 1 ms artificial response delay. URL validation/DNS is not part of this benchmark; it remains covered by unit tests.",
+  "cold_start_run": {
+    "sessions": 16,
+    "max_concurrent_sessions": 4,
+    "simulated_http_requests": 48,
+    "total_elapsed_ms": 99.37,
+    "latency_ms_median": 5.05,
+    "latency_ms_p95_nearest_rank": 80.95,
+    "successful_sessions": 16,
+    "failed_sessions": 0
+  },
+  "warmup_session": {
+    "ok": true,
+    "latency_ms": 73.64
+  },
+  "steady_state": {
+    "sessions": 16,
+    "max_concurrent_sessions": 4,
+    "simulated_http_requests": 48,
+    "simulated_max_concurrent_http_calls": 4,
+    "total_elapsed_ms": 22.28,
+    "sessions_per_second": 718.06,
+    "simulated_requests_per_second": 2154.18,
+    "latency_ms_median": 4.99,
+    "latency_ms_p95_nearest_rank": 6.03,
+    "successful_sessions": 16,
+    "failed_sessions": 0
+  },
+  "steady_state_per_session": [
+    {
+      "ok": true,
+      "latency_ms": 5.407800083048642
+    },
+    {
+      "ok": true,
+      "latency_ms": 5.714200087822974
+    },
+    {
+      "ok": true,
+      "latency_ms": 5.869399989023805
+    },
+    {
+      "ok": true,
+      "latency_ms": 6.032300065271556
+    },
+    {
+      "ok": true,
+      "latency_ms": 5.472299992106855
+    },
+    {
+      "ok": true,
+      "latency_ms": 4.534799954853952
+    },
+    {
+      "ok": true,
+      "latency_ms": 4.940900020301342
+    },
+    {
+      "ok": true,
+      "latency_ms": 4.9449000507593155
+    },
+    {
+      "ok": true,
+      "latency_ms": 5.0900999922305346
+    },
+    {
+      "ok": true,
+      "latency_ms": 4.988100030459464
+    },
+    {
+      "ok": true,
+      "latency_ms": 4.9983999924734235
+    },
+    {
+      "ok": true,
+      "latency_ms": 4.962500068359077
+    },
+    {
+      "ok": true,
+      "latency_ms": 4.693299997597933
+    },
+    {
+      "ok": true,
+      "latency_ms": 4.696799907833338
+    },
+    {
+      "ok": true,
+      "latency_ms": 5.365099990740418
+    },
+    {
+      "ok": true,
+      "latency_ms": 4.546200041659176
+    }
+  ]
+}
