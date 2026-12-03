@@ -44,7 +44,9 @@ Para repetir localmente o Ruff e os testes, na raiz do projeto:
 & 'C:\Users\USUARIO\AppData\Local\Programs\Python\Python312\python.exe' -m unittest discover -s backend\tests -v
 ```
 
-Depois que o workflow estiver publicado e tiver concluído uma execução, configure a regra de `main` no GitHub para exigir o check `Ruff, testes, proteção de .env`.
+No GitHub, `main` já exige Pull Request e o check `Ruff, testes, proteção de .env`. A regra se aplica também a administradores, não exige aprovação de revisor e bloqueia force-push e exclusão da branch. A execução do CI para o commit `c04421e32c64c693da6a273ef9bdc2cb253aa78e` terminou com sucesso: [ver execução](https://github.com/mdilevee-lgtm/organizacao-repositorio/actions/runs/47094339193).
+
+A issue [#1 — fortalecer testes do pipeline e reprodutibilidade das dependências](https://github.com/mdilevee-lgtm/organizacao-repositorio/issues/1) registra a próxima rodada. Não há workflow de deploy nem deployments registrados; CD fica pendente até a escolha do provedor de hospedagem. Secret Scanning e Push Protection também seguem pendentes de ativação nas configurações do repositório.
 
 ## FFmpeg no Windows
 
