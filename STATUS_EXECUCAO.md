@@ -192,3 +192,12 @@ O painel continua ativo em `127.0.0.1:8000`: `/health` respondeu `ok`, `/` respo
 Benchmark sintético, sem rede externa ou chamadas a modelo: 16 sessões, concorrência máxima 4 e 48 respostas HTTP simuladas por rodada; 16/16 sucesso e zero falhas. Rodada fria: 99,37 ms total, mediana 5,05 ms e p95 80,95 ms. Após uma sessão de aquecimento (73,64 ms), rodada medida: 22,28 ms total, mediana 4,99 ms e p95 6,03 ms. RSS/HTML foram mocks com atraso de 1 ms; esses números não representam latência nem throughput contra publicadores reais. Detalhes: `output/local_batch/scraper_load_test_20261202.json`; relatório: `output/local_batch/relatorio_estabilidade_scraper_20261202.md`.
 
 Com o Python 3.12 exato do projeto, `py_compile` passou e `python -m unittest discover -s .\\backend\\tests -v` passou em **26 testes** (1,765 s). As regressões incluem RSS vazio/indisponível, página curta, bloqueio de loopback, UTF-8 do worker e propagação do diagnóstico do scraper até a API/painel, além das validações de backend e painel. Nenhum valor do `.env` foi exibido.
+
+
+## CI local com GitHub Actions — 03/12/2026
+
+Criado `.github/workflows/ci.yml`, acionado em Pull Requests para `main`, pushes para `main` e manualmente. O job tem `contents: read`, usa Python 3.12 e `actions/setup-python` com cache pip derivado dos requirements; instala `requirements-ci.txt`, roda Ruff e `python -m unittest discover -s backend/tests -v`, e falha se encontrar arquivos dotenv rastreados, exceto o `.env.example` da raiz. O workflow não usa secrets e não faz deploy. A configuração Ruff fica em `ruff.toml` (`E4`, `E7`, `E9`, `F`, alvo Python 3.12); Ruff está fixado em `requirements-ci.txt` na versão validada `0.17.6`.
+
+Para deixar o lint básico passar, removi imports não utilizados e uma variável sem uso, e troquei uma lambda local por uma função equivalente; não foi intencional alterar o comportamento do pipeline. O README agora documenta instalação e reprodução local do CI.
+
+Validação local concluída: `ruff check agents backend` passou; os **26 testes** de `backend/tests` passaram; `compileall -q agents backend` passou; o workflow foi carregado por PyYAML e o job foi encontrado; a guarda de arquivos dotenv não encontrou nenhum arquivo proibido rastreado; `git diff --check` passou. Nenhum `.env` foi lido ou exibido. As regras de proteção de `main`, Secret Scanning e Push Protection ainda não foram configuradas no GitHub. Após a publicação do workflow e uma primeira execução bem-sucedida, configure o check `Ruff, testes, proteção de .env` nas regras de `main`.

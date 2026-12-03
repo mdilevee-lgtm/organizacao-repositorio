@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import sys
-
 import uvicorn
 
 if __name__ == "__main__":

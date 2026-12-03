@@ -32,6 +32,20 @@ Comandos PowerShell, executados na raiz do projeto:
 
 O `--dry-run` não chama pesquisa nem o modelo de texto. Para Tech & Chips, use explicitamente `output\test_fixtures\tech_chips_hbm_dryrun_reference.json`; a referência padrão continua sendo o roteiro Financeiro aprovado `output\roteiros_aprovados\financas_exp_nuvem_aprovado_20261124T234338Z\approved_script.json`. Os dry-runs ainda usam Edge TTS, FFmpeg e ffprobe. A voz padrão é `pt-BR-FranciscaNeural`, personalizável por `--voice` ou `EDGE_TTS_VOICE`.
 
+## CI com GitHub Actions
+
+O workflow `.github/workflows/ci.yml` roda em Pull Requests para `main`, pushes para `main` e também pode ser acionado manualmente. Ele usa Python 3.12, cache pip baseado nos manifests de dependências, Ruff fixado em `requirements-ci.txt`, a suíte `unittest` do backend e uma verificação que rejeita arquivos dotenv rastreados (permitindo apenas o `.env.example` da raiz). Não usa secrets nem executa deploy.
+
+Para repetir localmente o Ruff e os testes, na raiz do projeto:
+
+```powershell
+& 'C:\Users\USUARIO\AppData\Local\Programs\Python\Python312\python.exe' -m pip install -r .\requirements-ci.txt
+& 'C:\Users\USUARIO\AppData\Local\Programs\Python\Python312\python.exe' -m ruff check agents backend
+& 'C:\Users\USUARIO\AppData\Local\Programs\Python\Python312\python.exe' -m unittest discover -s backend\tests -v
+```
+
+Depois que o workflow estiver publicado e tiver concluído uma execução, configure a regra de `main` no GitHub para exigir o check `Ruff, testes, proteção de .env`.
+
 ## FFmpeg no Windows
 
 O renderer encontrou FFmpeg e ffprobe em `%LOCALAPPDATA%\Microsoft\WinGet\Links`. Se precisar instalar o pacote em outro computador Windows:

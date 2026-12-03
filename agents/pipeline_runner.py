@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 import copy
-import html
 import io
 import ipaddress
 import json
@@ -1609,10 +1608,8 @@ def run(args: argparse.Namespace) -> int:
     _write_json(out_dir / "highlight_alignment.json", alignment_counts)
     draft_errors = validate_script(draft, args.channel, args.aspect_ratio, args.scene_count, research=research)
     _write_json(out_dir / "draft_script.json", draft)
-    review_used = False
     if draft_errors:
         print("Rascunho falhou na validação local; fazendo a única revisão automática...")
-        review_used = True
         revision_system = writer_system + f"\n\nREVISÃO OBRIGATÓRIA: resolva cada erro apontado e confira todos os campos. Remova qualquer placeholder, inclusive [nome do apresentador], sem deixar colchetes ou chaves. Crie exatamente {args.scene_count} cenas. Em 9:16, mantenha 35–45 segundos declarados, 75–95 palavras faladas no total (hard max 100) e cerca de 25–33 palavras por cena. Use exclusivamente fatos do dossiê; associe MI300X a HBM3, não a HBM4. Não diga que a Micron desenvolveu ou inventou HBM: a fonte a descreve. TSV significa through-silicon vias, não Trench-Single Via Stacks. Cada destaque deve ser uma expressão curta copiada literalmente da fala da própria cena, inclusive números e unidades. Remova saudações, repetições, jargão não explicado e metáforas redundantes; não inclua pedidos promocionais. Retorne somente JSON."
         revision_input = {"research": research, "script_to_fix": draft,
                           "validation_errors": draft_errors,

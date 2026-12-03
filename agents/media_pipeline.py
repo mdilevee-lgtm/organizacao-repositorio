@@ -290,10 +290,13 @@ def _align_recording_to_script(scenes: list[dict[str, Any]], recognized: list[di
                               audio_duration: float) -> tuple[list[dict[str, Any]], float]:
     expected = [token for scene in scenes for token in re.findall(r"\S+", str(scene.get("narration", "")))]
     recognized_tokens = [str(item.get("text", "")).strip() for item in recognized]
-    normalize = lambda value: "".join(
-        char for char in unicodedata.normalize("NFKD", value.casefold())
-        if char.isalnum()
-    )
+
+    def normalize(value: str) -> str:
+        return "".join(
+            char for char in unicodedata.normalize("NFKD", value.casefold())
+            if char.isalnum()
+        )
+
     expected_keys = [normalize(token) for token in expected]
     recognized_keys = [normalize(token) for token in recognized_tokens]
     matcher = difflib.SequenceMatcher(None, expected_keys, recognized_keys, autojunk=False)
