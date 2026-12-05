@@ -334,10 +334,13 @@ class BackendApiTests(unittest.TestCase):
             self.assertIsNotNone(stored)
             source_path = Path(stored["recording_input_path"])
             self.assertEqual(source_path.read_bytes(), webm_audio)
-            self.assertEqual(source_path.parent, self.root / "output" / "audio" / "recordings")
+            expected_recordings_dir = self.root / "output" / "audio" / "recordings"
+            self.assertTrue(
+                source_path.parent.samefile(expected_recordings_dir),
+                f"{source_path.parent} and {expected_recordings_dir} must identify the same directory",
+            )
             self.assertNotIn("recording_input_path", self.client.get("/api/videos").json()[0])
             self.assertNotIn("recording_input_path", self.client.get(f"/api/videos/{created['id']}").json())
-
             unauthorized = dict(metadata, voice_authorized=False)
             unauthorized_header = base64.b64encode(
                 json.dumps(unauthorized, ensure_ascii=False).encode("utf-8"),
