@@ -15,7 +15,7 @@
   <div class="shell">
     <header class="topbar">
       <div class="brand"><div class="brandmark" aria-hidden="true">M</div><div><h1>MotionStudio-YT</h1><p>Produção audiovisual · painel local</p></div></div>
-      <div class="local-pill"><i></i> Somente neste computador</div>
+      <div class="local-pill"><i></i> Painel neste computador</div>
     </header>
     <div class="layout">
       <aside class="panel form-panel">
@@ -25,8 +25,30 @@
           <div class="field" id="custom-channel-wrap" hidden><label for="custom-channel">Nome do novo canal</label><input id="custom-channel" maxlength="80" placeholder="Ex.: Ciência em Minutos"><p class="hint">Para produzir, o canal também precisa ser configurado no dossiê editorial e no pipeline.</p></div>
           <div class="field"><label for="topic">Tema do vídeo</label><input id="topic" required minlength="3" maxlength="500" placeholder="Ex.: Como a memória HBM acelera a IA"></div>
           <div class="field"><label for="format">Formato</label><select id="format"><option value="9:16">1080 × 1920 · Vertical</option><option value="16:9">1920 × 1080 · Horizontal</option></select></div>
-          <div class="field"><label for="voice">Modo de voz</label><select id="voice"><option value="edge">Voz sintética · Edge TTS</option><option value="gravado" disabled>Gravar no navegador · Etapa 7</option><option value="clonado" disabled>Minha voz clonada · Etapa 7</option></select></div>
-          <p class="voice-note">Gravação no navegador e clonagem local ainda não estão ativadas. Por enquanto, o modo disponível é Edge TTS.</p>
+          <div class="field"><label for="voice">Modo de voz</label><select id="voice"><option value="edge">Voz sintética · Edge TTS</option><option value="gravado">Gravar narração neste navegador</option><option value="clonado">Minha voz clonada · ElevenLabs</option></select></div>
+          <p id="voice-note" class="voice-note">A narração é sintetizada por Edge TTS. Selecione outro modo para usar gravação local ou a voz clonada configurada.</p>
+          <section id="recording-controls" hidden aria-label="Gravação da narração" style="border:1px solid #2d3c50;background:#0d151f;border-radius:12px;padding:13px;margin:12px 0">
+            <p class="hint" style="margin:0 0 10px">Grave a narração usando o microfone deste computador. Você poderá ouvir ou cancelar antes de enviar o áudio ao pipeline local.</p>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button id="record-start" class="secondary" type="button">Iniciar gravação</button>
+              <button id="record-stop" class="secondary" type="button" disabled>Parar</button>
+              <button id="record-cancel" class="danger" type="button" disabled>Cancelar áudio</button>
+            </div>
+            <p id="recording-message" class="hint" role="status" aria-live="polite" style="margin-top:9px">Nenhum áudio gravado.</p>
+            <audio id="recording-preview" controls preload="metadata" hidden style="display:block;width:100%;margin-top:8px"></audio>
+            <label style="display:flex;align-items:flex-start;gap:8px;margin-top:12px;font-size:11px;line-height:1.5;color:#d5dfeb">
+              <input id="voice-authorized" type="checkbox" style="margin-top:2px">
+              Confirmo que sou a pessoa locutora ou tenho autorização explícita para usar esta gravação.
+            </label>
+            <p class="hint" style="margin-top:7px">O áudio original é armazenado localmente em <code>output/audio/recordings</code>, sem envio a serviços de clonagem.</p>
+          </section>
+          <section id="clone-consent-controls" hidden aria-label="Consentimento para narração na nuvem" style="border:1px solid #493b23;background:#211b12;border-radius:12px;padding:13px;margin:12px 0">
+            <p class="hint" style="margin:0 0 10px;color:#e5c98e">A síntese clonada envia o texto aprovado da narração ao ElevenLabs. Este job não envia a gravação de referência; o cadastro do clone é uma operação separada, via CLI, com confirmação explícita.</p>
+            <label style="display:flex;align-items:flex-start;gap:8px;font-size:11px;line-height:1.5;color:#f2d394">
+              <input id="clone-authorized" type="checkbox" style="margin-top:2px">
+              Confirmo que a voz clonada é minha ou tenho autorização explícita e autorizo o envio do texto da narração ao ElevenLabs.
+            </label>
+          </section>
           <div class="notice"><span aria-hidden="true">i</span><span>A produção completa usa pesquisa online e o modelo local/configurado, além de TTS e FFmpeg. Os erros são mostrados sem credenciais.</span></div>
           <button class="primary" id="submit-button" type="submit"><span aria-hidden="true">＋</span> Gerar vídeo</button>
           <p id="form-message" class="hint" role="status" style="margin-top:10px"></p>
@@ -64,11 +86,76 @@
       let items = [];
       let detailCache = null;
       let toastTimer = null;
+      let mediaRecorder = null;
+      let mediaStream = null;
+      let microphoneRequestPending = false;
+      let recordingParts = [];
+      let recordingBlob = null;
+      let recordingObjectUrl = null;
+      let discardCurrentRecording = false;
       const labels = {queued:'Na fila', researching:'Pesquisando online', writing_script:'Escrevendo roteiro', auditing:'Supervisor', waiting_recording:'Aguardando gravação', generating_audio:'Gerando áudio', rendering:'Renderizando MP4', completed:'Concluído', failed:'Falhou'};
       const activeStates = new Set(['queued','researching','writing_script','auditing','waiting_recording','generating_audio','rendering']);
       const esc = (value) => String(value ?? '');
       const fmtDuration = (value) => Number.isFinite(Number(value)) ? `${Number(value).toFixed(1)} s` : '';
       function notify(message){ const el=$('toast'); el.textContent=message; el.classList.add('show'); clearTimeout(toastTimer); toastTimer=setTimeout(()=>el.classList.remove('show'),3200); }
+      function closeMicrophone(){ if(mediaStream){mediaStream.getTracks().forEach(track=>track.stop());mediaStream=null;} }
+      function clearRecordedAudio(){
+        recordingBlob=null;recordingParts=[];
+        if(recordingObjectUrl){URL.revokeObjectURL(recordingObjectUrl);recordingObjectUrl=null;}
+        const preview=$('recording-preview');preview.pause();preview.removeAttribute('src');preview.hidden=true;preview.load();
+        $('recording-message').textContent='Nenhum áudio gravado.';
+      }
+      function syncRecordingMode(){
+        const mode=$('voice').value;
+        const recording=mode==='gravado';
+        const cloned=mode==='clonado';
+        $('recording-controls').hidden=!recording;
+        $('clone-consent-controls').hidden=!cloned;
+        $('voice-note').textContent=recording?'A gravação é capturada e processada neste computador. Você pode ouvir ou cancelar antes do envio.':cloned?'A síntese via ElevenLabs envia o texto da narração ao serviço externo; a amostra de referência não é enviada por este job.':'A narração é sintetizada por Edge TTS neste fluxo.';
+        $('record-start').disabled=microphoneRequestPending||Boolean(mediaRecorder);
+        $('record-stop').disabled=mediaRecorder?.state!=='recording';
+        $('record-cancel').disabled=mediaRecorder?.state!=='recording'&&!recordingBlob;
+        $('submit-button').innerHTML=recording?'<span aria-hidden="true">＋</span> Gerar com áudio gravado':cloned?'<span aria-hidden="true">＋</span> Gerar com ElevenLabs':'<span aria-hidden="true">＋</span> Gerar vídeo';
+      }
+      async function startRecording(){
+        if(microphoneRequestPending||mediaRecorder)return;
+        if(!navigator.mediaDevices?.getUserMedia||typeof MediaRecorder==='undefined'){notify('Este navegador não oferece gravação de áudio compatível.');return;}
+        clearRecordedAudio();discardCurrentRecording=false;microphoneRequestPending=true;syncRecordingMode();
+        try{
+          const acquiredStream=await navigator.mediaDevices.getUserMedia({audio:true});microphoneRequestPending=false;
+          if($('voice').value!=='gravado'){acquiredStream.getTracks().forEach(track=>track.stop());syncRecordingMode();return;}
+          mediaStream=acquiredStream;
+          const candidates=['audio/webm;codecs=opus','audio/webm','audio/mp4','audio/ogg;codecs=opus'];
+          const mimeType=candidates.find(type=>MediaRecorder.isTypeSupported(type));
+          const recorder=new MediaRecorder(mediaStream,mimeType?{mimeType}:undefined);mediaRecorder=recorder;
+          recordingParts=[];
+          recorder.ondataavailable=(event)=>{if(event.data?.size)recordingParts.push(event.data);};
+          recorder.onerror=()=>{closeMicrophone();recordingParts=[];if(mediaRecorder===recorder)mediaRecorder=null;syncRecordingMode();notify('O navegador não conseguiu gravar o áudio.');};
+          recorder.onstop=()=>{
+            const cancelled=discardCurrentRecording;discardCurrentRecording=false;closeMicrophone();
+            if(cancelled){recordingParts=[];$('recording-message').textContent='Gravação cancelada; nenhum áudio foi enviado.';if(mediaRecorder===recorder)mediaRecorder=null;syncRecordingMode();return;}
+            const type=recorder.mimeType||recordingParts[0]?.type||'';
+            const blob=new Blob(recordingParts,{type});if(mediaRecorder===recorder)mediaRecorder=null;
+            if(blob.size===0||blob.size>100*1024*1024){recordingParts=[];$('recording-message').textContent=blob.size?'Gravação acima do limite local de 100 MB.':'Nenhum áudio capturado.';syncRecordingMode();return;}
+            const normalizedType=type.split(';',1)[0].trim().toLowerCase();
+            if(!['audio/webm','audio/ogg','audio/mp4','audio/wav','audio/wave','audio/x-wav','audio/mpeg','audio/aac'].includes(normalizedType)){$('recording-message').textContent='Formato de áudio não suportado pelo pipeline; tente outro navegador.';recordingParts=[];syncRecordingMode();return;}
+            recordingBlob=new Blob(recordingParts,{type:normalizedType});recordingParts=[];
+            recordingObjectUrl=URL.createObjectURL(recordingBlob);const preview=$('recording-preview');preview.src=recordingObjectUrl;preview.hidden=false;
+            $('recording-message').textContent=`Gravação pronta para pré-escuta (${(recordingBlob.size/1024/1024).toFixed(2)} MB).`;
+            syncRecordingMode();
+          };
+          recorder.start();$('recording-message').textContent='Gravando… pressione Parar quando terminar.';syncRecordingMode();
+        }catch(error){microphoneRequestPending=false;closeMicrophone();mediaRecorder=null;recordingParts=[];syncRecordingMode();notify(error.name==='NotAllowedError'?'Permita o acesso ao microfone para gravar.':'Não foi possível iniciar a gravação neste computador.');}
+      }
+      function cancelRecording(){
+        if(mediaRecorder?.state==='recording'){discardCurrentRecording=true;mediaRecorder.stop();}
+        else{clearRecordedAudio();$('recording-message').textContent='Gravação cancelada; nenhum áudio foi enviado.';}
+        $('voice-authorized').checked=false;syncRecordingMode();
+      }
+      $('voice').addEventListener('change',()=>{if($('voice').value!=='gravado'){if(mediaRecorder?.state==='recording')cancelRecording();clearRecordedAudio();$('voice-authorized').checked=false;}if($('voice').value!=='clonado')$('clone-authorized').checked=false;syncRecordingMode();});
+      $('record-start').addEventListener('click',startRecording);
+      $('record-stop').addEventListener('click',()=>{if(mediaRecorder?.state==='recording')mediaRecorder.stop();});
+      $('record-cancel').addEventListener('click',cancelRecording);
       async function api(url, options={}){
         const response = await fetch(url, {headers:{'Content-Type':'application/json',...(options.headers||{})}, ...options});
         const body = await response.json().catch(()=>null);
@@ -159,12 +246,25 @@
       form.addEventListener('submit',async(event)=>{
         event.preventDefault(); const button=$('submit-button'); const msg=$('form-message'); msg.textContent='';
         const channelValue=$('channel').value; const channel=channelValue==='__custom__'?$('custom-channel').value.trim():channelValue;
-        const payload={channel,topic:$('topic').value.trim(),aspect_ratio:$('format').value,voice_mode:$('voice').value};
+        const mode=$('voice').value;
+        const recorded=mode==='gravado';
+        const cloned=mode==='clonado';
+        if(recorded&&(!recordingBlob||!$('voice-authorized').checked)){msg.textContent='Grave e ouça a narração; confirme também que é a locutora ou tem autorização explícita.';return;}
+        if(cloned&&!$('clone-authorized').checked){msg.textContent='Confirme que a voz é sua/autorizada e que permite enviar o texto da narração ao ElevenLabs.';return;}
+        const payload={channel,topic:$('topic').value.trim(),aspect_ratio:$('format').value};
+        if(recorded)payload.voice_authorized=true;else if(cloned){payload.voice_mode='clonado';payload.voice_authorized=true;}else payload.voice_mode='edge';
         button.disabled=true; button.textContent='Enfileirando…';
         try{
-          const created=await api('/api/videos',{method:'POST',body:JSON.stringify(payload)}); $('topic').value=''; selectedId=created.id; notify('Produção adicionada à fila sequencial.'); await refresh();
+          let created;
+          if(recorded){
+            const bytes=new TextEncoder().encode(JSON.stringify(payload));let binary='';for(const byte of bytes)binary+=String.fromCharCode(byte);
+            const response=await fetch('/api/videos/recorded',{method:'POST',headers:{'Content-Type':recordingBlob.type,'X-MotionStudio-Video-Job-Base64':btoa(binary)},body:recordingBlob});
+            const body=await response.json().catch(()=>null);if(!response.ok)throw new Error(body?.detail||`Falha HTTP ${response.status}`);created=body;
+            clearRecordedAudio();$('voice-authorized').checked=false;
+          }else created=await api('/api/videos',{method:'POST',body:JSON.stringify(payload)});
+          $('topic').value=''; selectedId=created.id; notify('Produção adicionada à fila sequencial.'); await refresh();
         }catch(error){msg.textContent=error.message;notify(error.message);}
-        finally{button.disabled=false;button.innerHTML='<span aria-hidden="true">＋</span> Gerar vídeo';}
+        finally{button.disabled=false;syncRecordingMode();}
       });
       $('copy-description').addEventListener('click',async()=>{
         const data=detailCache;if(!data){notify('Selecione um vídeo primeiro.');return;}
@@ -174,7 +274,7 @@
         try{await navigator.clipboard.writeText(text);notify('Descrição e fontes copiadas.');}
         catch(_){const area=document.createElement('textarea');area.value=text;area.style.position='fixed';area.style.opacity='0';document.body.append(area);area.select();const ok=document.execCommand('copy');area.remove();notify(ok?'Descrição e fontes copiadas.':'Não foi possível acessar a área de transferência.');}
       });
-      loadChannels().then(refresh);
+      syncRecordingMode();loadChannels().then(refresh);
       setInterval(refresh,3000);
     })();
   </script>

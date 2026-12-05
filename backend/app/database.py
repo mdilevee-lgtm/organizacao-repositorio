@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 DB_PATH = Path(os.environ.get("MOTIONSTUDIO_DB_PATH", str(ROOT / "data" / "motionstudio.sqlite3")))
 if not DB_PATH.is_absolute():
     DB_PATH = (ROOT / DB_PATH).resolve()
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 VIDEO_STATUSES = {
     "queued", "researching", "writing_script", "auditing", "waiting_recording",
     "generating_audio", "rendering", "completed", "failed",
@@ -107,6 +107,7 @@ def init_db(db_path: Path | None = None) -> None:
                 topic TEXT NOT NULL,
                 aspect_ratio TEXT NOT NULL CHECK (aspect_ratio IN ('9:16', '16:9')),
                 voice_mode TEXT NOT NULL CHECK (voice_mode IN ('edge', 'gravado', 'clonado')),
+                recording_input_path TEXT,
                 status TEXT NOT NULL CHECK (status IN (
                     'queued', 'researching', 'writing_script', 'auditing', 'waiting_recording',
                     'generating_audio', 'rendering', 'completed', 'failed'
@@ -154,8 +155,12 @@ def init_db(db_path: Path | None = None) -> None:
         if "stage_message" not in run_columns:
             conn.execute("ALTER TABLE runs ADD COLUMN stage_message TEXT NOT NULL DEFAULT ''")
 
-        if version < SCHEMA_VERSION:
-            # Backfill a truthful snapshot for legacy runs; NOT EXISTS keeps retries idempotent.
+        video_columns = _columns(conn, "videos")
+        if "recording_input_path" not in video_columns:
+            conn.execute("ALTER TABLE videos ADD COLUMN recording_input_path TEXT")
+
+        if version < 2:
+            # Backfill only during v1→v2; v2→v3 must preserve current run progress.
             conn.execute("""
                 UPDATE runs SET
                     progress_percent=CASE WHEN status='completed' THEN 100 ELSE progress_percent END,
@@ -421,13 +426,15 @@ def update_run_progress(run_id: str, stage: str, progress_percent: int, message:
 
 
 def create_video(video_id: str, *, channel_name: str, topic: str, aspect_ratio: str,
-                 voice_mode: str, db_path: Path | None = None) -> dict[str, Any]:
+                 voice_mode: str, recording_input_path: str | None = None,
+                 db_path: Path | None = None) -> dict[str, Any]:
     now = utc_now()
     with connection(db_path) as conn:
         conn.execute(
-            "INSERT INTO videos(id, channel_name, topic, aspect_ratio, voice_mode, status, progress_percent, "
-            "current_stage, stage_message, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'queued', 0, 'queued', ?, ?, ?)",
-            (video_id, channel_name, topic, aspect_ratio, voice_mode, "Aguardando worker sequencial.", now, now),
+            "INSERT INTO videos(id, channel_name, topic, aspect_ratio, voice_mode, recording_input_path, status, progress_percent, "
+            "current_stage, stage_message, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'queued', 0, 'queued', ?, ?, ?)",
+            (video_id, channel_name, topic, aspect_ratio, voice_mode, recording_input_path,
+             "Aguardando worker sequencial.", now, now),
         )
         _event(conn, "video", video_id, "queued", 0, "queued", "Aguardando worker sequencial.")
     result = get_video(video_id, db_path)

@@ -216,6 +216,25 @@ def execute_video_job(video_id: str, database_path: str) -> None:
         "--output-dir", str(script_output),
         "--progress-file", str(progress_path),
     ]
+    if video["voice_mode"] == "gravado":
+        source_value = video.get("recording_input_path")
+        recording_root = (ROOT / "output" / "audio" / "recordings").resolve()
+        try:
+            if not isinstance(source_value, str) or not source_value:
+                raise ValueError("missing recording")
+            source_path = Path(source_value).resolve(strict=True)
+            source_path.relative_to(recording_root)
+            if not source_path.is_file():
+                raise ValueError("recording is not a file")
+        except (OSError, RuntimeError, ValueError):
+            database.fail_video(
+                video_id,
+                error="Gravação de entrada ausente ou inválida; envie novamente o áudio antes de tentar.",
+                db_path=db_path,
+            )
+            LOGGER.warning("recorded_audio_missing_or_invalid video_id=%s", video_id)
+            return
+        command.extend(["--audio-path", str(source_path)])
     database.update_video_progress(video_id, "researching", 1, "Iniciando produção completa.", db_path)
     try:
         code = _run_pipeline_command(

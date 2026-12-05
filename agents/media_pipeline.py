@@ -8,10 +8,23 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unicodedata
 from pathlib import Path
 from typing import Any, Callable
+
+_ROOT = Path(__file__).resolve().parents[1]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+from agents.elevenlabs_adapter import ElevenLabsAdapter  # noqa: E402
+from agents.brand_system import get_brand_system  # noqa: E402
+from agents.hyperframes_renderer import (  # noqa: E402
+    HyperFramesUnavailableError,
+    build_dynamic_caption_groups,
+    render_hyperframes_video,
+)
 
 TICKS_PER_SECOND = 10_000_000  # edge-tts WordBoundary offsets are 100-ns ticks
 WIDE = (1920, 1080)
@@ -123,7 +136,69 @@ def _audio_duration(path: Path, ffprobe: str) -> float:
     return duration
 
 
-async def _synthesize_scene(text: str, destination: Path, voice: str) -> list[dict[str, Any]]:
+def _character_alignment_to_boundaries(alignment: dict[str, Any]) -> list[dict[str, Any]]:
+    characters = alignment.get("characters")
+    starts = alignment.get("character_start_times_seconds")
+    ends = alignment.get("character_end_times_seconds")
+    if not isinstance(characters, list) or not isinstance(starts, list) or not isinstance(ends, list):
+        return []
+    count = min(len(characters), len(starts), len(ends))
+    boundaries: list[dict[str, Any]] = []
+    token: list[str] = []
+    token_start: float | None = None
+    token_end = 0.0
+
+    def flush() -> None:
+        nonlocal token, token_start, token_end
+        word = "".join(token).strip()
+        if word and token_start is not None and token_end > token_start:
+            boundaries.append({"offset": token_start, "duration": token_end - token_start, "text": word})
+        token = []
+        token_start = None
+        token_end = 0.0
+
+    for index in range(count):
+        character = str(characters[index])
+        try:
+            start = float(starts[index])
+            end = float(ends[index])
+        except (TypeError, ValueError):
+            flush()
+            continue
+        if not math.isfinite(start) or not math.isfinite(end) or end <= start:
+            flush()
+            continue
+        if character.isspace():
+            flush()
+            continue
+        if token_start is None:
+            token_start = max(0.0, start)
+        token.append(character)
+        token_end = max(token_end, end)
+    flush()
+    return boundaries
+
+
+async def _synthesize_scene(
+    text: str,
+    destination: Path,
+    voice: str,
+    *,
+    voice_mode: str = "edge",
+    elevenlabs_adapter: ElevenLabsAdapter | None = None,
+) -> list[dict[str, Any]]:
+    if voice_mode == "clonado":
+        if elevenlabs_adapter is None:
+            raise RuntimeError("O adaptador ElevenLabs não foi configurado para a voz clonada.")
+        audio, alignment = await asyncio.to_thread(elevenlabs_adapter.synthesize_with_timestamps, text)
+        if not audio:
+            raise RuntimeError("ElevenLabs não retornou áudio para uma cena.")
+        destination.write_bytes(audio)
+        if destination.stat().st_size == 0:
+            raise RuntimeError("ElevenLabs não retornou áudio utilizável para uma cena.")
+        return _character_alignment_to_boundaries(alignment)
+    if voice_mode != "edge":
+        raise ValueError("A síntese por cena aceita apenas os modos edge e clonado.")
     try:
         import edge_tts
     except ImportError as exc:
@@ -204,10 +279,18 @@ def _make_group(words: list[dict[str, Any]]) -> dict[str, Any]:
 
 def _write_srt(scenes: list[dict[str, Any]], segment_boundaries: list[list[dict[str, Any]]],
                segment_durations: list[float], destination: Path, aspect: str) -> None:
+    if len(scenes) != len(segment_boundaries) or len(scenes) != len(segment_durations):
+        raise RuntimeError("As cenas, os timestamps e as durações precisam ter o mesmo tamanho.")
+    try:
+        durations = [float(duration) for duration in segment_durations]
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("As durações das cenas precisam ser números positivos.") from exc
+    if any(not math.isfinite(duration) or duration <= 0 for duration in durations):
+        raise RuntimeError("As durações das cenas precisam ser números positivos.")
     max_chars = 42 if aspect == "9:16" else 58
     entries: list[tuple[float, float, str]] = []
     scene_offset = 0.0
-    for scene, boundaries, duration in zip(scenes, segment_boundaries, segment_durations):
+    for scene, boundaries, duration in zip(scenes, segment_boundaries, durations):
         cues = _caption_groups(boundaries, max_chars)
         for cue in cues:
             start = scene_offset + min(duration, max(0.0, cue["start"]))
@@ -347,9 +430,13 @@ def _align_recording_to_script(scenes: list[dict[str, Any]], recognized: list[di
 
 
 def _allocate_scene_durations(scenes: list[dict[str, Any]], total_duration: float) -> list[float]:
+    try:
+        total_duration = float(total_duration)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("Não foi possível repartir a duração do áudio entre as cenas.") from exc
     weights = [max(1, len(re.findall(r"\S+", str(scene.get("narration", ""))))) for scene in scenes]
     total_weight = sum(weights)
-    if not scenes or total_duration <= 0 or total_weight <= 0:
+    if not scenes or not math.isfinite(total_duration) or total_duration <= 0 or total_weight <= 0:
         raise RuntimeError("Não foi possível repartir a duração do áudio entre as cenas.")
     result: list[float] = []
     consumed = 0.0
@@ -367,6 +454,12 @@ def _allocate_scene_durations(scenes: list[dict[str, Any]], total_duration: floa
 
 def _write_srt_from_boundaries(boundaries: list[dict[str, Any]], destination: Path,
                                aspect: str, audio_duration: float) -> None:
+    try:
+        audio_duration = float(audio_duration)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("A duração do áudio precisa ser um número positivo.") from exc
+    if not math.isfinite(audio_duration) or audio_duration <= 0:
+        raise RuntimeError("A duração do áudio precisa ser um número positivo.")
     max_chars = 42 if aspect == "9:16" else 58
     clean: list[dict[str, Any]] = []
     for item in boundaries:
@@ -397,10 +490,18 @@ def _srt_seconds(value: str) -> float:
     if not match:
         raise RuntimeError(f"Timestamp SRT inválido: {value}")
     hours, minutes, seconds, milliseconds = (int(part) for part in match.groups())
+    if minutes >= 60 or seconds >= 60:
+        raise RuntimeError(f"Timestamp SRT inválido: {value}")
     return hours * 3600 + minutes * 60 + seconds + milliseconds / 1000
 
 
 def _validate_srt(path: Path, audio_duration: float) -> None:
+    try:
+        audio_duration = float(audio_duration)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("A duração do áudio precisa ser um número positivo.") from exc
+    if not math.isfinite(audio_duration) or audio_duration <= 0:
+        raise RuntimeError("A duração do áudio precisa ser um número positivo.")
     text = path.read_text(encoding="utf-8-sig")
     pattern = re.compile(r"(?m)^\d+\s*\n(\d{2,}:\d{2}:\d{2},\d{3}) --> (\d{2,}:\d{2}:\d{2},\d{3})\s*$")
     cues = pattern.findall(text)
@@ -693,26 +794,134 @@ def _notify_progress(callback: Callable[[str, int, str], None] | None,
         return
 
 
+def _render_with_pillow_and_ffmpeg(
+    *,
+    ffmpeg: str,
+    scenes: list[dict[str, Any]],
+    channel: str,
+    aspect: str,
+    expected: tuple[int, int],
+    segment_durations: list[float],
+    total_duration: float,
+    work: Path,
+    temp_audio: Path,
+    subtitle_output: Path,
+    blank_default_srt: Path,
+    temp_video: Path,
+    progress_callback: Callable[[str, int, str], None] | None,
+) -> None:
+    frame_paths: list[Path] = []
+    for index, scene in enumerate(scenes):
+        frame = work / f"frame_{index + 1:02d}.png"
+        _render_frame(scene, channel, aspect, index, len(scenes), frame)
+        frame_paths.append(frame)
+        percent = 82 + round(5 * (index + 1) / len(scenes))
+        _notify_progress(
+            progress_callback, "rendering", percent,
+            f"Quadro visual {index + 1} de {len(scenes)} preparado.",
+        )
+    frame_manifest = work / "frames.txt"
+    manifest_lines = []
+    for frame, duration in zip(frame_paths, segment_durations):
+        manifest_lines.extend((f"file '{_ffmpeg_concat_quote(frame)}'", f"duration {duration:.6f}"))
+    manifest_lines.append(f"file '{_ffmpeg_concat_quote(frame_paths[-1])}'")
+    frame_manifest.write_text("\n".join(manifest_lines) + "\n", encoding="utf-8")
+
+    subtitle_path = _ffmpeg_filter_quote(subtitle_output)
+    # SRT/libass uses a 384x288 virtual canvas unless explicit ASS metadata is supplied.
+    subtitle_font_px = 42 if aspect == "9:16" else 38
+    subtitle_size = max(1, round(subtitle_font_px * 384 / expected[0]))
+    subtitle_side_px = 96 if aspect == "9:16" else 120
+    subtitle_side_margin = max(1, round(subtitle_side_px * 384 / expected[0]))
+    subtitle_bottom_px = 190 if aspect == "9:16" else 78
+    subtitle_bottom_margin = max(1, round(subtitle_bottom_px * 288 / expected[1]))
+    subtitle_style = (
+        f"FontName=Segoe UI,FontSize={subtitle_size},Bold=1,"
+        "PrimaryColour=&H00F7F4EC,OutlineColour=&H00101824,"
+        "BackColour=&H70101824,BorderStyle=3,Outline=2,Shadow=1,Alignment=2,"
+        f"MarginL={subtitle_side_margin},MarginR={subtitle_side_margin},MarginV={subtitle_bottom_margin}"
+    )
+    video_filter = (
+        f"fps=30,subtitles=filename='{subtitle_path}':force_style='{subtitle_style}',format=yuv420p"
+    )
+    _notify_progress(progress_callback, "rendering", 92, "FFmpeg renderizando o MP4 com áudio e legendas.")
+    _run([
+        ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", str(frame_manifest),
+        "-i", str(temp_audio), "-i", str(subtitle_output), "-i", str(blank_default_srt),
+        "-map", "0:v:0", "-map", "1:a:0", "-map", "2:0", "-map", "3:0",
+        "-vf", video_filter, "-r", "30",
+        "-c:v", "libx264", "-preset", "medium", "-crf", "22",
+        "-c:a", "aac", "-b:a", "160k", "-c:s", "mov_text",
+        "-metadata:s:s:0", "language=por", "-disposition:s:0", "0",
+        "-metadata:s:s:1", "language=und", "-disposition:s:1", "default", "-movflags", "+faststart",
+        "-t", f"{total_duration:.6f}", str(temp_video),
+    ], stage="renderização do MP4 com áudio e faixa SRT")
+
+
+def _mux_hyperframes_video(
+    *,
+    ffmpeg: str,
+    hf_video: Path,
+    temp_audio: Path,
+    subtitle_output: Path,
+    blank_default_srt: Path,
+    total_duration: float,
+    temp_video: Path,
+) -> None:
+    _run([
+        ffmpeg, "-y", "-i", str(hf_video),
+        "-i", str(temp_audio), "-i", str(subtitle_output), "-i", str(blank_default_srt),
+        "-map", "0:v:0", "-map", "1:a:0", "-map", "2:0", "-map", "3:0",
+        "-vf", "fps=30,format=yuv420p", "-r", "30",
+        "-c:v", "libx264", "-preset", "medium", "-crf", "20",
+        "-c:a", "aac", "-b:a", "160k", "-c:s", "mov_text",
+        "-metadata:s:s:0", "language=por", "-disposition:s:0", "0",
+        "-metadata:s:s:1", "language=und", "-disposition:s:1", "default", "-movflags", "+faststart",
+        "-t", f"{total_duration:.6f}", str(temp_video),
+    ], stage="muxing HyperFrames MP4 com áudio e faixa SRT")
+
+
 def render_media(script: dict[str, Any], *, audio_dir: Path, video_dir: Path, base_name: str,
                  voice: str = "pt-BR-FranciscaNeural", audio_path: Path | None = None,
+                 voice_mode: str = "edge", elevenlabs_adapter: ElevenLabsAdapter | None = None,
                  whisper_model: str = "base",
+                 renderer: str = "auto",
                  progress_callback: Callable[[str, int, str], None] | None = None) -> dict[str, Any]:
-    """Build PT-BR scene audio, word-timed SRT, illustrated still frames and a validated MP4."""
+    """Build PT-BR scene audio, word-timed SRT, HyperFrames (or Pillow fallback) visuals and a validated MP4."""
     ffmpeg, ffprobe = _require_tools()
     try:
         from PIL import Image, ImageDraw  # noqa: F401
         from mutagen.mp3 import MP3  # noqa: F401
     except ImportError as exc:
         raise RuntimeError("Dependências de mídia ausentes; execute pip install -r agents/requirements.txt.") from exc
-    if not isinstance(script, dict) or not script.get("scenes"):
+    if not isinstance(script, dict) or not isinstance(script.get("scenes"), list) or not script["scenes"]:
         raise ValueError("O roteiro não contém cenas renderizáveis.")
     aspect = script.get("aspect_ratio")
     if aspect not in ("9:16", "16:9"):
         raise ValueError("aspect_ratio precisa ser 9:16 ou 16:9.")
     channel = str(script.get("channel", ""))
     scenes = script["scenes"]
+    if any(not isinstance(scene, dict) for scene in scenes):
+        raise ValueError("Cada cena precisa ser um objeto JSON.")
     if any(not str(scene.get("narration", "")).strip() for scene in scenes):
         raise ValueError("Toda cena precisa conter narração para gerar áudio e legenda.")
+    if voice_mode not in {"edge", "gravado", "clonado"}:
+        raise ValueError("voice_mode precisa ser edge, gravado ou clonado.")
+    if audio_path is not None and voice_mode == "clonado":
+        raise ValueError("Escolha áudio gravado ou voz clonada, não ambos.")
+    effective_voice_mode = "gravado" if audio_path is not None else voice_mode
+    if effective_voice_mode == "gravado" and audio_path is None:
+        raise ValueError("O modo gravado exige audio_path.")
+    if effective_voice_mode == "clonado" and elevenlabs_adapter is None:
+        elevenlabs_adapter = ElevenLabsAdapter.from_environment()
+
+    requested_renderer = (renderer or "auto").strip().casefold()
+    if requested_renderer == "auto":
+        env_renderer = os.getenv("MOTIONSTUDIO_RENDERER", "").strip().casefold()
+        if env_renderer in {"hyperframes", "pillow"}:
+            requested_renderer = env_renderer
+    if requested_renderer not in {"auto", "hyperframes", "pillow"}:
+        raise ValueError("renderer precisa ser auto, hyperframes ou pillow.")
 
     audio_dir.mkdir(parents=True, exist_ok=True)
     video_dir.mkdir(parents=True, exist_ok=True)
@@ -727,14 +936,19 @@ def render_media(script: dict[str, Any], *, audio_dir: Path, video_dir: Path, ba
         segment_durations: list[float] = []
         temp_audio = work / "narration.mp3"
         subtitle_output = work / "subtitles.srt"
+        boundaries_by_scene: list[list[dict[str, Any]]] | None = None
+        recorded_boundaries: list[dict[str, Any]] | None = None
         if audio_path is None:
             _notify_progress(progress_callback, "generating_audio", 67, "Sintetizando a narração por cena.")
             raw_segments: list[Path] = []
-            boundaries_by_scene: list[list[dict[str, Any]]] = []
+            boundaries_by_scene = []
             source_durations: list[float] = []
             for index, scene in enumerate(scenes, start=1):
                 raw_path = work / f"scene_{index:02d}_tts.mp3"
-                boundaries = asyncio.run(_synthesize_scene(str(scene["narration"]), raw_path, voice))
+                boundaries = asyncio.run(_synthesize_scene(
+                    str(scene["narration"]), raw_path, voice,
+                    voice_mode=effective_voice_mode, elevenlabs_adapter=elevenlabs_adapter,
+                ))
                 duration = _audio_duration(raw_path, ffprobe)
                 if not boundaries:
                     boundaries = _approximate_boundaries(str(scene["narration"]), duration)
@@ -781,58 +995,77 @@ def render_media(script: dict[str, Any], *, audio_dir: Path, video_dir: Path, ba
         _validate_srt(subtitle_output, total_duration)
         _notify_progress(progress_callback, "rendering", 82, "Áudio e SRT prontos; compondo cenas visuais.")
 
-        frame_paths: list[Path] = []
-        for index, scene in enumerate(scenes):
-            frame = work / f"frame_{index+1:02d}.png"
-            _render_frame(scene, channel, aspect, index, len(scenes), frame)
-            frame_paths.append(frame)
-            percent = 82 + round(5 * (index + 1) / len(scenes))
-            _notify_progress(progress_callback, "rendering", percent,
-                             f"Quadro visual {index + 1} de {len(scenes)} preparado.")
-        frame_manifest = work / "frames.txt"
-        manifest_lines = []
-        for frame, duration in zip(frame_paths, segment_durations):
-            manifest_lines.extend((f"file '{_ffmpeg_concat_quote(frame)}'", f"duration {duration:.6f}"))
-        manifest_lines.append(f"file '{_ffmpeg_concat_quote(frame_paths[-1])}'")
-        frame_manifest.write_text("\n".join(manifest_lines) + "\n", encoding="utf-8")
-
         expected = VERTICAL if aspect == "9:16" else WIDE
         temp_video = work / "render.mp4"
-        subtitle_path = _ffmpeg_filter_quote(work / "subtitles.srt")
-        # SRT/libass uses a 384x288 virtual canvas unless explicit ASS metadata is supplied.
-        subtitle_font_px = 42 if aspect == "9:16" else 38
-        subtitle_size = max(1, round(subtitle_font_px * 384 / expected[0]))
-        subtitle_side_px = 96 if aspect == "9:16" else 120
-        subtitle_side_margin = max(1, round(subtitle_side_px * 384 / expected[0]))
-        subtitle_bottom_px = 190 if aspect == "9:16" else 78
-        subtitle_bottom_margin = max(1, round(subtitle_bottom_px * 288 / expected[1]))
-        subtitle_style = (
-            f"FontName=Segoe UI,FontSize={subtitle_size},Bold=1,"
-            "PrimaryColour=&H00F7F4EC,OutlineColour=&H00101824,"
-            "BackColour=&H70101824,BorderStyle=3,Outline=2,Shadow=1,Alignment=2,"
-            f"MarginL={subtitle_side_margin},MarginR={subtitle_side_margin},MarginV={subtitle_bottom_margin}"
-        )
-        video_filter = (
-            f"fps=30,subtitles=filename='{subtitle_path}':force_style='{subtitle_style}',format=yuv420p"
-        )
         # FFmpeg 9 auto-marks a sole subtitle stream as default even when given disposition 0.
         # A zero-width blank default track prevents that fallback; the real captions stay non-default.
         blank_default_srt = work / "blank_default.srt"
         blank_default_srt.write_text(
             "1\n00:00:00,000 --> 00:00:00,100\n\u200b\n", encoding="utf-8-sig"
         )
-        _notify_progress(progress_callback, "rendering", 92, "FFmpeg renderizando o MP4 com áudio e legendas.")
-        _run([
-            ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", str(frame_manifest),
-            "-i", str(temp_audio), "-i", str(subtitle_output), "-i", str(blank_default_srt),
-            "-map", "0:v:0", "-map", "1:a:0", "-map", "2:0", "-map", "3:0",
-            "-vf", video_filter, "-r", "30",
-            "-c:v", "libx264", "-preset", "medium", "-crf", "22",
-            "-c:a", "aac", "-b:a", "160k", "-c:s", "mov_text",
-            "-metadata:s:s:0", "language=por", "-disposition:s:0", "0",
-            "-metadata:s:s:1", "language=und", "-disposition:s:1", "default", "-movflags", "+faststart",
-            "-t", f"{total_duration:.6f}", str(temp_video),
-        ], stage="renderização do MP4 com áudio e faixa SRT")
+
+        renderer_used = "pillow"
+        brand_aesthetic: str | None = None
+        hf_fallback_reason: str | None = None
+
+        if requested_renderer in {"auto", "hyperframes"}:
+            try:
+                brand = get_brand_system(channel)
+                brand_aesthetic = brand.aesthetic_name
+                caption_groups = build_dynamic_caption_groups(
+                    scenes,
+                    boundaries_by_scene=boundaries_by_scene,
+                    segment_durations=segment_durations,
+                    flat_boundaries=recorded_boundaries,
+                    brand=brand,
+                    aspect=aspect,
+                )
+                hf_raw = work / "hyperframes_raw.mp4"
+                _notify_progress(progress_callback, "rendering", 85, "Renderizando cenas e legendas dinâmicas com HyperFrames.")
+                render_hyperframes_video(
+                    script=script,
+                    segment_durations=segment_durations,
+                    caption_groups=caption_groups,
+                    work_dir=work,
+                    output_mp4=hf_raw,
+                )
+                _notify_progress(progress_callback, "rendering", 93, "Compondo MP4 final com áudio e faixa SRT.")
+                _mux_hyperframes_video(
+                    ffmpeg=ffmpeg,
+                    hf_video=hf_raw,
+                    temp_audio=temp_audio,
+                    subtitle_output=subtitle_output,
+                    blank_default_srt=blank_default_srt,
+                    total_duration=total_duration,
+                    temp_video=temp_video,
+                )
+                renderer_used = "hyperframes"
+            except (HyperFramesUnavailableError, RuntimeError, subprocess.SubprocessError, OSError, ValueError) as exc:
+                if requested_renderer == "hyperframes":
+                    raise
+                hf_fallback_reason = str(exc)[:240]
+                _notify_progress(
+                    progress_callback, "rendering", 84,
+                    "HyperFrames indisponível nesta execução; usando motor visual Pillow como fallback.",
+                )
+
+        if renderer_used != "hyperframes":
+            _render_with_pillow_and_ffmpeg(
+                ffmpeg=ffmpeg,
+                scenes=scenes,
+                channel=channel,
+                aspect=aspect,
+                expected=expected,
+                segment_durations=segment_durations,
+                total_duration=total_duration,
+                work=work,
+                temp_audio=temp_audio,
+                subtitle_output=subtitle_output,
+                blank_default_srt=blank_default_srt,
+                temp_video=temp_video,
+                progress_callback=progress_callback,
+            )
+
         _notify_progress(progress_callback, "rendering", 97, "Render concluído; validando faixas e decodificação integral.")
         report = _validate_video(ffmpeg, ffprobe, temp_video, expected, total_duration)
         if not (work / "subtitles.srt").is_file() or (work / "subtitles.srt").stat().st_size == 0:
@@ -846,10 +1079,15 @@ def render_media(script: dict[str, Any], *, audio_dir: Path, video_dir: Path, ba
         "audio_path": str(audio_final),
         "srt_path": str(srt_final),
         "video_path": str(video_final),
-        "voice": voice if audio_path is None else "gravado",
-        "audio_mode": "edge" if audio_path is None else "gravado",
+        "voice": voice if effective_voice_mode == "edge" else (
+            "ElevenLabs voice clone" if effective_voice_mode == "clonado" else "gravado"
+        ),
+        "audio_mode": effective_voice_mode,
         "whisper_model": whisper_model if audio_path is not None else None,
         "transcript_script_match_ratio": transcript_match_ratio if audio_path is not None else None,
         "aspect_ratio": aspect,
+        "renderer_used": renderer_used,
+        "brand_aesthetic": brand_aesthetic,
+        "hyperframes_fallback_reason": hf_fallback_reason,
         **report,
     }

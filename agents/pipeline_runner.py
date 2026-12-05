@@ -32,6 +32,18 @@ except ImportError:  # execução direta: python agents/pipeline_runner.py
 ROOT = Path(__file__).resolve().parents[1]
 AGENTS = Path(__file__).resolve().parent
 LOG_PATH = ROOT / "logs" / "execucao.log"
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from agents.hyperframes_components import COMPONENT_TYPES  # noqa: E402
+from agents.elevenlabs_adapter import ElevenLabsAdapter, ElevenLabsAdapterError  # noqa: E402
+from agents.llm_router import ModelRouter  # noqa: E402
+from agents.script_enrichment import (  # noqa: E402
+    VALID_TRANSITIONS,
+    adapt_script_to_shorts,
+    enrich_script_components,
+    review_scene_timestamps,
+)
 
 
 def _load_dotenv_native(path: Path) -> None:
@@ -770,7 +782,7 @@ def normalize_verified_hbm_phrases(script: dict[str, Any]) -> int:
     scenes = script.get("scenes", []) if isinstance(script, dict) else []
     replacements = (
         (re.compile(r"\bTrench[-\s]+Single[-\s]+Via\s+Stacks?\b", re.I), "through-silicon vias"),
-        (re.compile(r"\bdesenvolvid[ao]\s+pela\s+Micron\b", re.I), "descrita pela Micron"),
+        (re.compile(r"\bdesenvolvid[oa]s?\s+pela\s+Micron\b", re.I), "descrita pela Micron"),
         (re.compile(r"\bdeveloped\s+by\s+Micron\b", re.I), "described by Micron"),
     )
     for scene in scenes if isinstance(scenes, list) else []:
@@ -996,11 +1008,26 @@ def validate_script(script: dict[str, Any], channel: str, aspect: str, scene_cou
         "scene_id", "role", "top_title", "bg_theme", "character_preset",
         "analogy_visual", "narration", "caption_highlights", "duration_sec",
     }
+    optional_scene = {"component_type", "component_props", "lower_third", "transition"}
     scene_ids: set[str] = set()
     for index, scene in enumerate(scenes, start=1):
-        if not isinstance(scene, dict) or set(scene) != required_scene:
+        if not isinstance(scene, dict) or not required_scene.issubset(scene) or not set(scene).issubset(required_scene | optional_scene):
             errors.append(f"Cena {index}: chaves ausentes ou não previstas no schema.")
             continue
+        comp_type = scene.get("component_type")
+        if comp_type is not None and comp_type not in COMPONENT_TYPES:
+            errors.append(f"Cena {index}: component_type inválido ({comp_type}).")
+        comp_props = scene.get("component_props")
+        if comp_props is not None and not isinstance(comp_props, dict):
+            errors.append(f"Cena {index}: component_props deve ser um objeto JSON.")
+        lower_third = scene.get("lower_third")
+        if lower_third is not None and (
+            not isinstance(lower_third, dict) or not str(lower_third.get("title") or "").strip()
+        ):
+            errors.append(f"Cena {index}: lower_third deve conter title não vazio.")
+        transition = scene.get("transition")
+        if transition is not None and transition not in VALID_TRANSITIONS:
+            errors.append(f"Cena {index}: transition inválida ({transition}).")
         if not all(isinstance(scene[key], str) and scene[key].strip() for key in (
             "scene_id", "role", "top_title", "bg_theme", "character_preset", "analogy_visual", "narration"
         )):
@@ -1467,6 +1494,36 @@ def _make_client():
     return OpenAI(api_key=api_key, base_url=base_url, timeout=180, max_retries=0)
 
 
+def _routed_tool_chat(
+    router: ModelRouter, role: str, fallback_client: Any, fallback_model: str,
+    system: str, user: str, schema_name: str, schema: dict[str, Any], tools: ResearchTools,
+    max_tokens: int = 3600,
+) -> tuple[dict[str, Any], int]:
+    result, route = router.call_with_fallback(
+        role=role,
+        default_client=fallback_client,
+        default_model=fallback_model,
+        invoke=lambda c, r: _tool_chat(c, r.model, system, user, schema_name, schema, tools, max_tokens=max_tokens),
+    )
+    _record_model_event("route_used", role=role, model=route.model, tier=route.tier, provider=route.provider)
+    return result
+
+
+def _routed_plain_chat(
+    router: ModelRouter, role: str, fallback_client: Any, fallback_model: str,
+    system: str, user: str, schema_name: str, schema: dict[str, Any],
+    max_tokens: int = 3000,
+) -> dict[str, Any]:
+    result, route = router.call_with_fallback(
+        role=role,
+        default_client=fallback_client,
+        default_model=fallback_model,
+        invoke=lambda c, r: _plain_chat(c, r.model, system, user, schema_name, schema, max_tokens=max_tokens),
+    )
+    _record_model_event("route_used", role=role, model=route.model, tier=route.tier, provider=route.provider)
+    return result
+
+
 def run(args: argparse.Namespace) -> int:
     global ACTIVE_RUN_DIR, ACTIVE_STAGE, ACTIVE_RESEARCH_TOOLS
     ACTIVE_RUN_DIR = None
@@ -1484,23 +1541,38 @@ def run(args: argparse.Namespace) -> int:
         reference_scenes = reference.get("scenes", []) if isinstance(reference, dict) else []
         if not isinstance(reference_scenes, list) or not reference_scenes:
             raise RuntimeError("O roteiro de referência do dry-run não contém cenas válidas.")
+        if getattr(args, "adapt_shorts", False) and reference.get("aspect_ratio") == "16:9":
+            router_dry = ModelRouter(
+                routing_mode=None if args.routing_mode == "auto" else args.routing_mode,
+                planner_model=args.planner_model,
+                executor_model=args.executor_model,
+            )
+            reference = adapt_script_to_shorts(
+                reference, scene_count=args.scene_count, router=router_dry,
+                chat_fn=_plain_chat, script_schema=SCRIPT_SCHEMA,
+            )
+            args.aspect_ratio = "9:16"
+            reference_scenes = reference.get("scenes", [])
         reference_errors = validate_script(
             reference, args.channel, args.aspect_ratio,
             len(reference_scenes),
         )
         if reference_errors:
             raise RuntimeError("Roteiro de referência inválido: " + "; ".join(reference_errors))
+        reference = enrich_script_components(reference)
         ACTIVE_STAGE = "media_dry_run"
         dry_stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        _report_progress("generating_audio", 60, "Gerando áudio, legendas e quadros do dry-run.")
+        _report_progress("generating_audio", 60, "Gerando áudio, legendas e cenas visuais do dry-run.")
         media_result = render_media(
             reference,
             audio_dir=ROOT / "output" / "audio",
             video_dir=ROOT / "output" / "videos" / "pilotos",
             base_name=f"dryrun_{_slug(reference['channel'])}_{dry_stamp}",
             voice=args.voice,
+            voice_mode=args.modo_voz,
             audio_path=args.audio_path if args.modo_voz == "gravado" else None,
             whisper_model=args.whisper_model,
+            renderer=args.renderer,
             progress_callback=_report_progress,
         )
         print("DRY RUN DE MÍDIA concluído; nenhuma busca ou chamada ao modelo de texto foi feita.")
@@ -1511,7 +1583,13 @@ def run(args: argparse.Namespace) -> int:
         _log_execution("dry_run_media_passed", json.dumps(media_result, ensure_ascii=False))
         return 0
 
-    client = _make_client()
+    router = ModelRouter(
+        routing_mode=None if args.routing_mode == "auto" else args.routing_mode,
+        planner_model=args.planner_model,
+        executor_model=args.executor_model,
+        event_recorder=_record_model_event,
+    )
+    client = _make_client() if router.routing_mode == "local" else None
     model = args.model
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     topic_slug = _slug(args.topic or "pauta-atual")
@@ -1545,8 +1623,9 @@ def run(args: argparse.Namespace) -> int:
         "initial_search_results": initial_search.get("results", []),
     }
     print("[1/3] Pesquisador: pesquisando fontes e montando dossiê...")
-    research, research_tool_rounds = _tool_chat(
-        client, model, researcher_system, json.dumps(researcher_input, ensure_ascii=False),
+    research, research_tool_rounds = _routed_tool_chat(
+        router, "research", client, model,
+        researcher_system, json.dumps(researcher_input, ensure_ascii=False),
         "research_dossier", RESEARCH_SCHEMA, tools, max_tokens=2200,
     )
     research, normalization = normalize_research_dossier(research, tools, args.topic)
@@ -1599,8 +1678,11 @@ def run(args: argparse.Namespace) -> int:
         "schema_reminder": "Retorne somente JSON do schema, incluindo fontes como pares titulo/url copiados exatamente de research.research_sources.",
     }
     print("[2/3] Roteirista: convertendo o dossiê em roteiro JSON...")
-    draft = _plain_chat(client, model, writer_system, json.dumps(writer_input, ensure_ascii=False),
-                        "video_script", SCRIPT_SCHEMA, max_tokens=1300)
+    draft = _routed_plain_chat(
+        router, "writer", client, model,
+        writer_system, json.dumps(writer_input, ensure_ascii=False),
+        "video_script", SCRIPT_SCHEMA, max_tokens=1300,
+    )
     source_lock = {"draft": lock_script_sources(draft, research)}
     hbm_phrase_counts = {"draft_hbm_term_corrections": normalize_verified_hbm_phrases(draft)}
     _write_json(out_dir / "hbm_text_normalization.json", hbm_phrase_counts)
@@ -1617,8 +1699,11 @@ def run(args: argparse.Namespace) -> int:
                                      "target_duration_sec": {"min": 35, "max": 45} if args.aspect_ratio == "9:16" else None,
                                      "target_narration_words": {"min": 75, "max": 95, "hard_max": 100} if args.aspect_ratio == "9:16" else None,
                                      "target_words_per_scene": {"min": 25, "max": 33} if args.aspect_ratio == "9:16" else None}}
-        revised = _plain_chat(client, model, revision_system, json.dumps(revision_input, ensure_ascii=False),
-                              "video_script", SCRIPT_SCHEMA, max_tokens=1300)
+        revised = _routed_plain_chat(
+            router, "writer", client, model,
+            revision_system, json.dumps(revision_input, ensure_ascii=False),
+            "video_script", SCRIPT_SCHEMA, max_tokens=1300,
+        )
         source_lock["writer_revision"] = lock_script_sources(revised, research)
         hbm_phrase_counts["writer_revision_hbm_term_corrections"] = normalize_verified_hbm_phrases(revised)
         _write_json(out_dir / "hbm_text_normalization.json", hbm_phrase_counts)
@@ -1635,9 +1720,11 @@ def run(args: argparse.Namespace) -> int:
                                             "target_duration_sec": {"min": 35, "max": 45},
                                             "target_narration_words": {"min": 75, "max": 95, "hard_max": 100},
                                             "target_words_per_scene": {"min": 25, "max": 33}}}
-            compressed = _plain_chat(client, model, compression_system,
-                                     json.dumps(compression_input, ensure_ascii=False),
-                                     "video_script", SCRIPT_SCHEMA, max_tokens=850)
+            compressed = _routed_plain_chat(
+                router, "compress_script", client, model,
+                compression_system, json.dumps(compression_input, ensure_ascii=False),
+                "video_script", SCRIPT_SCHEMA, max_tokens=850,
+            )
             source_lock["compression"] = lock_script_sources(compressed, research)
             hbm_phrase_counts["compression_hbm_term_corrections"] = normalize_verified_hbm_phrases(compressed)
             _write_json(out_dir / "hbm_text_normalization.json", hbm_phrase_counts)
@@ -1690,8 +1777,11 @@ def run(args: argparse.Namespace) -> int:
         "all_factual_claims_must_be_supported": True,
     }}
     print("[3/3] Supervisor: auditando fatos, JSON e regras editoriais...")
-    audit = _plain_chat(client, model, supervisor_system, json.dumps(audit_input, ensure_ascii=False),
-                        "supervisor_audit", AUDIT_SCHEMA, max_tokens=1800)
+    audit = _routed_plain_chat(
+        router, "supervisor", client, model,
+        supervisor_system, json.dumps(audit_input, ensure_ascii=False),
+        "supervisor_audit", AUDIT_SCHEMA, max_tokens=1800,
+    )
     _write_json(out_dir / "audit.json", audit)
     candidate = audit["corrected_script"]
     source_lock["supervisor"] = lock_script_sources(candidate, research)
@@ -1709,8 +1799,11 @@ def run(args: argparse.Namespace) -> int:
                                      "target_duration_sec": {"min": 35, "max": 45} if args.aspect_ratio == "9:16" else None,
                                      "target_narration_words": {"min": 75, "max": 95, "hard_max": 100} if args.aspect_ratio == "9:16" else None,
                                      "target_words_per_scene": {"min": 25, "max": 33} if args.aspect_ratio == "9:16" else None}}
-        revised = _plain_chat(client, model, revision_system, json.dumps(revision_input, ensure_ascii=False),
-                              "video_script", SCRIPT_SCHEMA, max_tokens=1300)
+        revised = _routed_plain_chat(
+            router, "writer", client, model,
+            revision_system, json.dumps(revision_input, ensure_ascii=False),
+            "video_script", SCRIPT_SCHEMA, max_tokens=1300,
+        )
         source_lock["supervisor_revision"] = lock_script_sources(revised, research)
         hbm_phrase_counts["supervisor_revision_hbm_term_corrections"] = normalize_verified_hbm_phrases(revised)
         _write_json(out_dir / "hbm_text_normalization.json", hbm_phrase_counts)
@@ -1720,9 +1813,11 @@ def run(args: argparse.Namespace) -> int:
         revision_errors = validate_script(revised, args.channel, args.aspect_ratio, args.scene_count, research=research)
         retry_input = {"research": audit_research, "script": revised,
                        "constraints": audit_input["constraints"]}
-        retry_audit = _plain_chat(client, model, supervisor_system,
-                                  json.dumps(retry_input, ensure_ascii=False), "supervisor_audit",
-                                  AUDIT_SCHEMA, max_tokens=1800)
+        retry_audit = _routed_plain_chat(
+            router, "supervisor", client, model,
+            supervisor_system, json.dumps(retry_input, ensure_ascii=False),
+            "supervisor_audit", AUDIT_SCHEMA, max_tokens=1800,
+        )
         _write_json(out_dir / "audit_retry.json", retry_audit)
         candidate = retry_audit["corrected_script"]
         source_lock["supervisor_retry"] = lock_script_sources(candidate, research)
@@ -1735,6 +1830,10 @@ def run(args: argparse.Namespace) -> int:
                 print(f"- {error}", file=sys.stderr)
             return 2
 
+    candidate = review_scene_timestamps(candidate)
+    candidate = enrich_script_components(
+        candidate, research=research, router=router, chat_fn=_plain_chat,
+    )
     source_lock["approved"] = lock_script_sources(candidate, research)
     _write_json(out_dir / "sources_lock.json", source_lock)
     _write_json(out_dir / "approved_script.json", candidate)
@@ -1746,8 +1845,10 @@ def run(args: argparse.Namespace) -> int:
         video_dir=ROOT / "output" / "videos" / "pilotos",
         base_name=out_dir.name,
         voice=args.voice,
+        voice_mode=args.modo_voz,
         audio_path=args.audio_path if args.modo_voz == "gravado" else None,
         whisper_model=args.whisper_model,
+        renderer=args.renderer,
         progress_callback=_report_progress,
     )
     description_summary = " ".join(str(scene.get("narration", "")) for scene in candidate.get("scenes", []))
@@ -1833,9 +1934,17 @@ def make_parser() -> argparse.ArgumentParser:
                         help="voz Edge TTS PT-BR (padrão: pt-BR-FranciscaNeural)")
     parser.add_argument("--modo-voz", "--voice-mode", dest="modo_voz",
                         choices=("edge", "gravado", "clonado"), default="edge",
-                        help="edge sintetiza fala; gravado usa um arquivo local; clonado ainda não é suportado")
+                        help="edge sintetiza localmente via Edge; gravado usa arquivo local; clonado usa ElevenLabs em nuvem")
     parser.add_argument("--audio-path", type=Path, default=None,
                         help="arquivo de narração para --modo-voz gravado; requer faster-whisper")
+    parser.add_argument("--create-elevenlabs-clone", type=Path, default=None,
+                        help=argparse.SUPPRESS)
+    parser.add_argument("--elevenlabs-clone-name", default=None,
+                        help="nome para cadastro de uma voz própria no ElevenLabs")
+    parser.add_argument("--confirm-own-voice", action="store_true",
+                        help="confirma que a amostra enviada é sua voz ou foi autorizada pelo titular")
+    parser.add_argument("--confirm-elevenlabs-upload", action="store_true",
+                        help="confirma o envio externo da amostra de voz ao ElevenLabs")
     parser.add_argument("--whisper-model", choices=("tiny", "base", "small"), default="base",
                         help="modelo local de alinhamento no modo gravado (padrão: base)")
     parser.add_argument("--reference-script", type=Path,
@@ -1843,6 +1952,16 @@ def make_parser() -> argparse.ArgumentParser:
                         help="JSON aprovado usado pelo --dry-run, sem chamada ao modelo de texto")
     parser.add_argument("--research-only", action="store_true",
                         help="pesquisar online e gerar research.json + *_descricao.txt sem roteirizar ou gerar mídia")
+    parser.add_argument("--renderer", choices=("auto", "hyperframes", "pillow"), default="auto",
+                        help="motor visual: auto (HyperFrames com fallback Pillow), hyperframes ou pillow")
+    parser.add_argument("--routing-mode", choices=("auto", "hybrid", "local"), default="auto",
+                        help="estratégia LLM: hybrid (externo planeja, Qwen local executa/fallback) ou local")
+    parser.add_argument("--planner-model", default=None,
+                        help="modelo opcional para planejamento/roteiro (Tier Plan Big)")
+    parser.add_argument("--executor-model", default=None,
+                        help="modelo local opcional para templates, timestamps e Shorts (Tier Execute Small)")
+    parser.add_argument("--adapt-shorts", action="store_true",
+                        help="adaptar roteiro 16:9 de referência para corte vertical 9:16 antes de renderizar")
     parser.add_argument("--dry-run", action="store_true",
                         help="montar TTS, SRT e MP4 com --reference-script, sem busca nem chamada ao modelo de texto")
     return parser
@@ -1852,6 +1971,30 @@ def main() -> None:
     global PROGRESS_FILE, CURRENT_PROGRESS
     parser = make_parser()
     args = parser.parse_args()
+    if args.create_elevenlabs_clone is not None:
+        if args.list_voices or args.channel or args.dry_run or args.research_only:
+            parser.error("--create-elevenlabs-clone é uma operação isolada; não combine com geração/pesquisa.")
+        if not args.elevenlabs_clone_name:
+            parser.error("--create-elevenlabs-clone exige --elevenlabs-clone-name.")
+        if not args.confirm_own_voice or not args.confirm_elevenlabs_upload:
+            parser.error(
+                "O upload exige --confirm-own-voice e --confirm-elevenlabs-upload; nenhuma amostra foi enviada."
+            )
+        try:
+            adapter = ElevenLabsAdapter.from_environment(require_voice_id=False)
+            result = adapter.create_instant_voice_clone(
+                args.create_elevenlabs_clone,
+                args.elevenlabs_clone_name,
+                confirm_own_voice=args.confirm_own_voice,
+                confirm_cloud_upload=args.confirm_elevenlabs_upload,
+            )
+        except ElevenLabsAdapterError as exc:
+            parser.error(str(exc))
+        print("Clone instantâneo cadastrado no ElevenLabs.")
+        print(f"ELEVENLABS_VOICE_ID={result['voice_id']}")
+        print(f"requires_verification={str(result['requires_verification']).lower()}")
+        print("Adicione o ID ao .env local; a chave não é exibida nem gravada pelo runner.")
+        return
     if args.list_voices:
         try:
             _print_edge_voices(args.voice_locale)
@@ -1880,12 +2023,17 @@ def main() -> None:
         args.progress_file = args.progress_file.expanduser().resolve()
     PROGRESS_FILE = args.progress_file
     CURRENT_PROGRESS = 0
-    if args.modo_voz == "clonado":
-        parser.error("--modo-voz clonado não está implementado; use edge ou gravado.")
     if args.modo_voz == "edge" and args.audio_path is not None:
         parser.error("--audio-path só pode ser usado com --modo-voz gravado.")
     if args.modo_voz == "gravado" and args.audio_path is None:
         parser.error("--modo-voz gravado exige --audio-path com o áudio da narração aprovada.")
+    if args.modo_voz == "clonado" and args.audio_path is not None:
+        parser.error("--audio-path não pode ser combinado com --modo-voz clonado.")
+    if args.modo_voz == "clonado":
+        try:
+            ElevenLabsAdapter.from_environment()
+        except ElevenLabsAdapterError as exc:
+            parser.error(str(exc))
     if args.audio_path is not None and (not args.audio_path.is_file() or args.audio_path.stat().st_size == 0):
         parser.error("--audio-path precisa apontar para um arquivo existente e não vazio.")
     if args.dry_run and args.research_only:

@@ -34,15 +34,19 @@ O `--dry-run` não chama pesquisa nem o modelo de texto. Para Tech & Chips, use 
 
 ## CI com GitHub Actions
 
-O workflow `.github/workflows/ci.yml` roda em Pull Requests para `main`, pushes para `main` e também pode ser acionado manualmente. Ele usa Python 3.12, cache pip baseado nos manifests de dependências, Ruff fixado em `requirements-ci.txt`, a suíte `unittest` do backend e uma verificação que rejeita arquivos dotenv rastreados (permitindo apenas o `.env.example` da raiz). Não usa secrets nem executa deploy.
+O workflow `.github/workflows/ci.yml` roda em Pull Requests para `main`, pushes para `main` e também pode ser acionado manualmente. O check Ubuntu mantém o nome obrigatório `Ruff, testes, proteção de .env`; um job adicional executa Ruff e as suítes do backend e dos agentes em Windows com Python 3.12. Ambos instalam `requirements-lock.txt` com verificação de hashes e usam cache pip baseado em todos os manifests. O lock é compilado de `requirements-ci.txt` (que agrega as dependências padrão, de backend/teste e Ruff); `agents/requirements-voice.txt` é opcional e não integra o lock padrão nem o CI. Não há secrets nem deploy.
 
 Para repetir localmente o Ruff e os testes, na raiz do projeto:
 
 ```powershell
-& 'C:\Users\USUARIO\AppData\Local\Programs\Python\Python312\python.exe' -m pip install -r .\requirements-ci.txt
+& 'C:\Users\USUARIO\.local\bin\uv.exe' pip compile .\requirements-ci.txt --python-version 3.12 --universal --generate-hashes --output-file .\requirements-lock.txt
+& 'C:\Users\USUARIO\AppData\Local\Programs\Python\Python312\python.exe' -m pip install --require-hashes -r .\requirements-lock.txt
 & 'C:\Users\USUARIO\AppData\Local\Programs\Python\Python312\python.exe' -m ruff check agents backend
 & 'C:\Users\USUARIO\AppData\Local\Programs\Python\Python312\python.exe' -m unittest discover -s backend\tests -v
+& 'C:\Users\USUARIO\AppData\Local\Programs\Python\Python312\python.exe' -m unittest discover -s agents\tests -v
 ```
+
+Para importar áudio gravado com faster-whisper, instale a dependência opcional separadamente após o ambiente padrão: `python -m pip install -r .\agents\requirements-voice.txt`. Ela não é necessária para Edge TTS, os testes de CI ou os dry-runs padrão.
 
 No GitHub, `main` já exige Pull Request e o check `Ruff, testes, proteção de .env`. A regra se aplica também a administradores, não exige aprovação de revisor e bloqueia force-push e exclusão da branch. A execução do CI para o commit `c04421e32c64c693da6a273ef9bdc2cb253aa78e` terminou com sucesso: [ver execução](https://github.com/mdilevee-lgtm/organizacao-repositorio/actions/runs/47094339193).
 
@@ -158,7 +162,7 @@ Quadros de inspeção estão em `output\local_batch\qa_edge-antonio_20261128t151
 
 ## Etapa 5 — backend FastAPI/SQLite (MVP local) — 28/11/2026
 
-A estrutura do backend está em `backend/`. O serviço local usa FastAPI/Uvicorn e SQLite da biblioteca padrão; o banco padrão fica em `data/motionstudio.sqlite3` (ignorado pelo Git). O schema atual é `user_version=2`: canais seed, roteiros, dry-runs, jobs de vídeo, estado/progresso atual e histórico de eventos. A migração v1→v2 é idempotente e preserva os registros existentes. `MOTIONSTUDIO_DB_PATH` permite apontar para outro caminho de banco, sem carregar nem exibir `.env`.
+A estrutura do backend está em `backend/`. O serviço local usa FastAPI/Uvicorn e SQLite da biblioteca padrão; o banco padrão fica em `data/motionstudio.sqlite3` (ignorado pelo Git). O schema atual é `user_version=3`: canais seed, roteiros, dry-runs, jobs de vídeo, estado/progresso atual, histórico de eventos e caminho privado da gravação de entrada. As migrações v1→v2 e v2→v3 são idempotentes e preservam os registros existentes. `MOTIONSTUDIO_DB_PATH` permite apontar para outro caminho de banco, sem carregar nem exibir `.env`.
 
 Instalação, testes e inicialização com Python 3.12:
 
@@ -169,7 +173,7 @@ Instalação, testes e inicialização com Python 3.12:
 .\iniciar_backend.bat
 ```
 
-Com o serviço ativo, documentação interativa: `http://127.0.0.1:8000/docs`; health: `http://127.0.0.1:8000/health`. Rotas principais: `GET /api/v1/channels`; `POST/GET /api/v1/scripts`; `GET /api/v1/scripts/{id}`; `POST /api/v1/scripts/{id}/approve`; `POST /api/v1/scripts/{id}/media-dry-runs`; `GET /api/v1/runs` e `GET /api/v1/runs/{id}`; `POST/GET /api/videos`; `GET /api/videos/{id}`; `POST /api/videos/{id}/retry`. Os dois canais do dossiê são cadastrados automaticamente.
+Com o serviço ativo, documentação interativa: `http://127.0.0.1:8000/docs`; health: `http://127.0.0.1:8000/health`. Rotas principais: `GET /api/v1/channels`; `POST/GET /api/v1/scripts`; `GET /api/v1/scripts/{id}`; `POST /api/v1/scripts/{id}/approve`; `POST /api/v1/scripts/{id}/media-dry-runs`; `GET /api/v1/runs` e `GET /api/v1/runs/{id}`; `POST/GET /api/videos`; `POST /api/videos/recorded` (upload local binário); `GET /api/videos/{id}`; `POST /api/videos/{id}/retry`. Os dois canais do dossiê são cadastrados automaticamente.
 
 `POST /api/v1/scripts` aceita o mesmo JSON público do runner. A API bloqueia campos extras, URLs que não sejam HTTP(S), placeholders em fala/tela, destaques que não apareçam na narração e CTAs antes da cena final. A rota `/approve` é **aprovação manual pela API** (`approval_method=manual_api`); ela não substitui nem afirma que o Supervisor de IA aprovou o roteiro. Após essa aprovação explícita, `/media-dry-runs` cria um job registrado no SQLite e executa apenas o renderer com `--dry-run`; não faz pesquisa nem chama modelo de texto. MP3/SRT/MP4 são produzidos nas pastas padrão do pipeline, e os caminhos são consultáveis no recurso `/api/v1/runs/{id}`.
 
@@ -194,7 +198,7 @@ Reteste final do checkpoint, após cobrir recuperação de jobs pendentes no sta
 
 Para iniciar, dê duplo clique em `iniciar_painel.bat` na raiz do projeto. Se o painel já estiver ativo, o atalho apenas abre `http://localhost:8000`; caso contrário, verifica/inicia o Ollama local quando disponível e inicia o Uvicorn em `127.0.0.1:8000`, configurado para o modelo local `qwen2.5:7b`. A rota `http://127.0.0.1:8000/health` verifica API, SQLite e worker. O serviço permanece restrito ao computador local; não o exponha à LAN ou à internet, pois ainda não há autenticação.
 
-A interface oferece formulário para canal, tema, proporção e Edge TTS; acompanhamento automático dos jobs e do estágio atual; catálogo dos MP4s legados; player HTML5; descrição e fontes verificadas; cópia da descrição com fontes; downloads de MP4, SRT, descrição e roteiro JSON; exclusão do registro sem apagar mídia; e retry explícito de jobs falhos. Gravação pelo navegador e voz clonada seguem desativadas e identificadas como Etapa 7.
+A interface oferece formulário para canal, tema, proporção e Edge TTS; acompanhamento automático dos jobs e do estágio atual; catálogo dos MP4s legados; player HTML5; descrição e fontes verificadas; cópia da descrição com fontes; downloads de MP4, SRT, descrição e roteiro JSON; exclusão do registro sem apagar mídia; e retry explícito de jobs falhos. No checkpoint original da Etapa 6, captura pelo navegador e voz clonada ainda estavam desativadas; a primeira fatia da Etapa 7 está documentada abaixo.
 
 **Validação deste checkpoint.** `/health` respondeu `ok` com SQLite disponível e worker sequencial ativo. Antes do job de validação, o catálogo listou 21 vídeos existentes. Um vídeo HBM foi aberto no player; a interface mostrou descrição, duas fontes e quatro downloads. O botão “Copiar descrição + fontes” confirmou a ação e as quatro rotas de artefato foram verificadas com respostas HTTP 206 e MIME/disposição esperados. A UI exibiu “Tentar novamente” para o job falho, mas o botão não foi acionado.
 
@@ -215,3 +219,31 @@ Validação após as alterações: com `C:\Users\USUARIO\AppData\Local\Programs\
 ### Reteste do painel — 02/12/2026
 
 `iniciar_painel.bat` reiniciou o serviço em `127.0.0.1:8000`. `/health` respondeu `ok` (SQLite e worker sequencial), a página inicial respondeu HTTP 200 e a API de vídeos foi consultada. Uma regressão com subprocesso e banco simulados confirmou que o diagnóstico classificado de pesquisa aparece em `error`, `stage_message` e no histórico entregue ao painel. O job histórico não foi repetido nem reescrito. Validação final com o Python 3.12: `py_compile` passou e a suíte completa passou em **26 testes**; não houve pesquisa externa nem chamadas a modelos. O painel foi deixado ativo apenas em loopback.
+
+
+## Etapa 7 — gravação de narração no navegador (primeira fatia) — 03/12/2026
+
+O modo `Gravar narração neste navegador` usa `MediaRecorder` apenas após ação explícita do usuário. A interface oferece iniciar/parar, pré-escuta e cancelamento; antes de enfileirar, exige a confirmação de que a pessoa é a locutora ou tem autorização explícita para usar a gravação. O navegador envia o áudio bruto somente ao endpoint local `POST /api/videos/recorded`; os metadados Unicode vão em um header Base64, sem `python-multipart`. O endpoint aceita formatos de áudio listados no código, confere os bytes iniciais do contêiner, limita a carga a 100 MiB e grava por streaming/arquivo temporário em `output/audio/recordings/`. Essa saída é local e ignorada pelo Git.
+
+Retomada de validação em 04/12/2026: o painel local foi iniciado e respondeu em `http://127.0.0.1:8000`; `/health` confirmou a API, o HTML retornou HTTP 200, a rota `POST /api/videos/recorded` consta no OpenAPI e `/api/v1/channels` retornou dois canais. Antes de iniciar, foi criado o snapshot `backups/motionstudio-pre-stage7-schema3-20261204.sqlite3`; a inicialização aplicou a migration e o SQLite agora reporta `user_version=3`. A listagem pública continuou sem expor `recording_input_path`; havia um vídeo registrado e nenhum job ativo. Um diagnóstico em Edge headless confirmou a página e os controles/canais no DOM, mas a automação de microfone virtual não concluiu o fluxo de gravação; portanto não é considerada validação de captura. Nenhum áudio foi enviado, nenhum job foi criado e não houve chamada a pesquisa, modelo, TTS ou render. A gravação com microfone físico e o fluxo de submissão/worker continuam pendentes.
+
+A migration SQLite `user_version=2→3` adiciona `recording_input_path` e é idempotente. O caminho fica restrito ao banco local: respostas das rotas públicas de job não o incluem. O worker só acrescenta `--audio-path` para `voice_mode=gravado`, depois de confirmar que o arquivo resolvido está dentro de `output/audio/recordings/`; jobs `edge` continuam sem esse argumento. A clonagem permanece desativada até o projeto definir tecnologia e provedor. A captura e o processamento do áudio gravado ficam locais; esta fatia não adiciona envio do áudio a serviço externo.
+
+Validação local em 03/12/2026, sem pesquisa, chamada a modelo, TTS, render ou acesso real ao microfone: `py_compile` passou nos módulos do backend e testes; **30 testes do backend passaram**, incluindo migration v2→v3, autorização, upload binário, MIME/assinatura, limite e ocultação do caminho; **22 testes dos agentes passaram**; Ruff `0.17.6` passou (`uv run --offline --with ruff==0.17.6 -- ruff check agents backend`); o script inline passou em `node --check`; PyYAML carregou `.github/workflows/ci.yml`; `git diff --check` passou. O upload foi testado em cliente HTTP simulado, não por gravação física de microfone no navegador.
+
+
+## Voz clonada ElevenLabs — implementação local (05/12/2026)
+
+O modo opcional `--modo-voz clonado` foi integrado ao runner, ao renderer, ao worker do backend e ao painel. Configure `ELEVENLABS_API_KEY` e `ELEVENLABS_VOICE_ID` no `.env` local; `ELEVENLABS_MODEL_ID` é opcional e usa `eleven_multilingual_v2` por padrão. O parser do runner carrega o `.env` da raiz sem imprimir os valores. `requests` já fazia parte das dependências, então não foi necessário adicionar uma biblioteca para o adaptador.
+
+A síntese usa `POST /v1/text-to-speech/{voice_id}/with-timestamps`, com retorno MP3 e alinhamento por caractere convertido em limites de palavras para o SRT. O texto aprovado de cada cena é enviado ao serviço externo ao produzir nesse modo; o job normal de síntese **não envia áudio de referência**. O painel mostra esse aviso e exige consentimento explícito antes de enfileirar. O adaptador mantém HTTPS fixo, não segue redirecionamentos, limita tamanho de áudio/arquivo, sanitiza erros e não repete automaticamente chamadas potencialmente faturáveis (inclusive timeout/429). A integração não promete retenção zero; as condições de armazenamento e uso devem ser conferidas na conta/provedor.
+
+O cadastro Instant Voice Clone é uma operação CLI separada, bloqueada salvo se ambos `--confirm-own-voice` e `--confirm-elevenlabs-upload` forem informados, além do nome e arquivo de áudio. Exemplo para uma execução futura — **não executado nesta implementação**:
+
+```powershell
+& 'C:\Users\USUARIO\AppData\Local\Programs\Python\Python312\python.exe' .\agents\pipeline_runner.py --create-elevenlabs-clone .\output\audio\recordings\amostra-propria.wav --elevenlabs-clone-name 'Minha voz' --confirm-own-voice --confirm-elevenlabs-upload
+```
+
+O comando envia a amostra indicada ao ElevenLabs e imprime o ID não secreto retornado; o usuário deve adicionar esse ID ao `.env` local. Não use uma gravação sem ser a própria voz ou sem autorização do titular. O teste automatizado verifica que a chamada não chega ao cliente HTTP simulado se qualquer consentimento faltar.
+
+Validação local desta implementação: `compileall` passou; os 39 testes de `agents/tests` passaram; os 30 testes de `backend/tests` passaram; Ruff 0.17.6 passou via `uv run --offline --with ruff==0.17.6`; `node --check` no JavaScript inline e `git diff --check` passaram. Os testes do adaptador usam HTTP simulado. **Não foi feita chamada real ao ElevenLabs, não foi gerado áudio clonado e nenhuma gravação de referência foi enviada.**
