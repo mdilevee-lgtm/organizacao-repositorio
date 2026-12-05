@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import tempfile
+import base64
 import json
 import sqlite3
 import threading
@@ -14,7 +15,7 @@ from pydantic import ValidationError
 
 from backend.app import database
 from backend.app.main import create_app
-from backend.app.schemas import VideoJobCreate, VideoScript
+from backend.app.schemas import RecordedVideoJobCreate, VideoJobCreate, VideoScript
 from backend.app.worker import ProgressFileTail, _run_pipeline_command, execute_video_job
 from agents.pipeline_runner import ResearchTools, _public_http_url
 
@@ -116,7 +117,7 @@ class BackendApiTests(unittest.TestCase):
         channels = self.client.get("/api/v1/channels").json()
         self.assertEqual({item["name"] for item in channels}, {"Tech & Chips", "Finanças Explicadas"})
         with database.connection(self.db_path) as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 3)
             self.assertIn("progress_percent", {row["name"] for row in conn.execute("PRAGMA table_info(runs)")})
 
     def test_worker_recovers_persisted_queued_video_on_startup(self) -> None:
@@ -183,7 +184,7 @@ class BackendApiTests(unittest.TestCase):
         database.init_db(legacy_path)
         database.init_db(legacy_path)
         with database.connection(legacy_path) as migrated:
-            self.assertEqual(migrated.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(migrated.execute("PRAGMA user_version").fetchone()[0], 3)
             columns = {row["name"] for row in migrated.execute("PRAGMA table_info(runs)")}
             self.assertTrue({"progress_percent", "current_stage", "stage_message"}.issubset(columns))
             legacy_run = migrated.execute(
@@ -198,6 +199,43 @@ class BackendApiTests(unittest.TestCase):
             self.assertEqual(len(legacy_event), 1)
             self.assertEqual((legacy_event[0]["status"], legacy_event[0]["progress_percent"],
                               legacy_event[0]["current_stage"]), ("completed", 100, "completed"))
+
+    def test_v2_database_migrates_recording_path_column_idempotently(self) -> None:
+        legacy_path = self.root / "legacy-v2.sqlite3"
+        database.init_db(legacy_path)
+        database.create_video(
+            "legacy-video", channel_name="Tech & Chips", topic="HBM para IA",
+            aspect_ratio="9:16", voice_mode="edge", db_path=legacy_path,
+        )
+        channel = database.get_channel_by_name("Tech & Chips", legacy_path)
+        assert channel is not None
+        database.create_script(
+            "legacy-script", channel["id"], "Tech & Chips", "9:16", "Roteiro legado", {}, legacy_path,
+        )
+        database.create_run("legacy-run", "legacy-script", legacy_path)
+        database.update_run_progress("legacy-run", "auditing", 42, "Progresso v2 preservado.", legacy_path)
+        with database.connection(legacy_path) as conn:
+            conn.execute("ALTER TABLE videos DROP COLUMN recording_input_path")
+            conn.execute("PRAGMA user_version = 2")
+
+        database.init_db(legacy_path)
+        database.init_db(legacy_path)
+        with database.connection(legacy_path) as conn:
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 3)
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(videos)")}
+            self.assertIn("recording_input_path", columns)
+            video = conn.execute("SELECT id, topic, status FROM videos WHERE id='legacy-video'").fetchone()
+            self.assertEqual((video["id"], video["topic"], video["status"]),
+                             ("legacy-video", "HBM para IA", "queued"))
+            run = conn.execute(
+                "SELECT status, progress_percent, current_stage, stage_message FROM runs WHERE id='legacy-run'",
+            ).fetchone()
+            self.assertEqual((run["status"], run["progress_percent"], run["current_stage"], run["stage_message"]),
+                             ("running", 42, "auditing", "Progresso v2 preservado."))
+            event_count = conn.execute(
+                "SELECT COUNT(*) FROM job_events WHERE entity_type='run' AND entity_id='legacy-run'",
+            ).fetchone()[0]
+            self.assertEqual(event_count, 2)
 
     def test_progress_file_tail_waits_for_complete_jsonl_records(self) -> None:
         progress_path = self.root / "progress.jsonl"
@@ -274,6 +312,98 @@ class BackendApiTests(unittest.TestCase):
         })
         self.assertEqual(response.status_code, 202, response.text)
         return response.json()
+
+    def test_recorded_audio_upload_requires_consent_and_hides_internal_path(self) -> None:
+        metadata = {
+            "channel": "Finanças Explicadas", "topic": "Juros compostos no parcelamento",
+            "aspect_ratio": "9:16", "voice_authorized": True,
+        }
+        encoded = base64.b64encode(json.dumps(metadata, ensure_ascii=False).encode("utf-8")).decode("ascii")
+        self.app.state.job_worker.enqueue = lambda *_: None
+        webm_audio = b"\x1a\x45\xdf\xa3" + b"motionstudio-test-audio"
+        with patch("backend.app.main.ROOT", self.root):
+            response = self.client.post(
+                "/api/videos/recorded", content=webm_audio,
+                headers={"Content-Type": "audio/webm;codecs=opus", "X-MotionStudio-Video-Job-Base64": encoded},
+            )
+            self.assertEqual(response.status_code, 202, response.text)
+            created = response.json()
+            self.assertEqual(created["voice_mode"], "gravado")
+            self.assertNotIn("recording_input_path", created)
+            stored = database.get_video(created["id"], self.db_path)
+            self.assertIsNotNone(stored)
+            source_path = Path(stored["recording_input_path"])
+            self.assertEqual(source_path.read_bytes(), webm_audio)
+            expected_recordings_dir = self.root / "output" / "audio" / "recordings"
+            self.assertTrue(
+                source_path.parent.samefile(expected_recordings_dir),
+                f"{source_path.parent} and {expected_recordings_dir} must identify the same directory",
+            )
+            self.assertNotIn("recording_input_path", self.client.get("/api/videos").json()[0])
+            self.assertNotIn("recording_input_path", self.client.get(f"/api/videos/{created['id']}").json())
+            unauthorized = dict(metadata, voice_authorized=False)
+            unauthorized_header = base64.b64encode(
+                json.dumps(unauthorized, ensure_ascii=False).encode("utf-8"),
+            ).decode("ascii")
+            rejected = self.client.post(
+                "/api/videos/recorded", content=webm_audio,
+                headers={"Content-Type": "audio/webm", "X-MotionStudio-Video-Job-Base64": unauthorized_header},
+            )
+            self.assertEqual(rejected.status_code, 422)
+
+            mismatch = self.client.post(
+                "/api/videos/recorded", content=b"not an audio container",
+                headers={"Content-Type": "audio/webm", "X-MotionStudio-Video-Job-Base64": encoded},
+            )
+            self.assertEqual(mismatch.status_code, 415)
+            with patch("backend.app.main.MAX_RECORDED_AUDIO_BYTES", 8):
+                oversized = self.client.post(
+                    "/api/videos/recorded", content=webm_audio,
+                    headers={"Content-Type": "audio/webm", "X-MotionStudio-Video-Job-Base64": encoded},
+                )
+            self.assertEqual(oversized.status_code, 413)
+            self.assertEqual(list(source_path.parent.iterdir()), [source_path])
+
+    def test_video_worker_passes_audio_path_only_for_recorded_jobs(self) -> None:
+        recordings = self.root / "output" / "audio" / "recordings"
+        recordings.mkdir(parents=True)
+        audio_path = recordings / "voice.webm"
+        audio_path.write_bytes(b"\x1a\x45\xdf\xa3" + b"fixture")
+        database.create_video(
+            "recorded-worker", channel_name="Tech & Chips", topic="Narração gravada",
+            aspect_ratio="9:16", voice_mode="gravado", recording_input_path=str(audio_path),
+            db_path=self.db_path,
+        )
+        database.create_video(
+            "edge-worker", channel_name="Tech & Chips", topic="Narração Edge",
+            aspect_ratio="9:16", voice_mode="edge", db_path=self.db_path,
+        )
+        database.create_video(
+            "cloned-worker", channel_name="Tech & Chips", topic="Narração clonada",
+            aspect_ratio="9:16", voice_mode="clonado", db_path=self.db_path,
+        )
+        captured: list[list[str]] = []
+
+        def fake_pipeline(command, **kwargs):
+            captured.append(command)
+            return 1
+
+        with patch("backend.app.worker.ROOT", self.root), patch(
+            "backend.app.worker._run_pipeline_command", side_effect=fake_pipeline,
+        ):
+            execute_video_job("recorded-worker", str(self.db_path))
+            execute_video_job("edge-worker", str(self.db_path))
+            execute_video_job("cloned-worker", str(self.db_path))
+
+        recorded_command, edge_command, cloned_command = captured
+        audio_index = recorded_command.index("--audio-path")
+        self.assertEqual(Path(recorded_command[audio_index + 1]), audio_path.resolve())
+        self.assertNotIn("--audio-path", edge_command)
+        clone_mode_index = cloned_command.index("--modo-voz")
+        self.assertEqual(cloned_command[clone_mode_index + 1], "clonado")
+        self.assertNotIn("--audio-path", cloned_command)
+        self.assertEqual(database.get_video("recorded-worker", self.db_path)["status"], "failed")
+        self.assertEqual(database.get_video("edge-worker", self.db_path)["status"], "failed")
 
     def test_research_diagnostic_reaches_panel_api_through_worker(self) -> None:
         created = self._enqueue_video("Teste isolado do diagnóstico do scraper")
@@ -382,6 +512,13 @@ class BackendApiTests(unittest.TestCase):
         self.assertEqual(self.client.post("/api/videos", json={
             "channel": "Tech & Chips", "topic": "tema válido", "voice_mode": "clonado",
         }).status_code, 422)
+        self.app.state.job_worker.enqueue = lambda *_: None
+        cloud_job = self.client.post("/api/videos", json={
+            "channel": "Tech & Chips", "topic": "voz própria via ElevenLabs",
+            "voice_mode": "clonado", "voice_authorized": True,
+        })
+        self.assertEqual(cloud_job.status_code, 202, cloud_job.text)
+        self.assertEqual(cloud_job.json()["voice_mode"], "clonado")
         self.assertEqual(self.client.post("/api/videos", json={
             "channel": "Tech & Chips", "topic": " " ,
         }).status_code, 422)
@@ -492,6 +629,25 @@ class ScriptSchemaTests(unittest.TestCase):
         self.assertEqual(model.topic, "HBM para IA")
         self.assertEqual(model.aspect_ratio, "9:16")
         self.assertEqual(model.voice_mode, "edge")
+        with self.assertRaises(ValidationError):
+            VideoJobCreate.model_validate({
+                "channel": "Tech & Chips", "topic": "Voz clonada", "voice_mode": "clonado",
+            })
+        consented = VideoJobCreate.model_validate({
+            "channel": "Tech & Chips", "topic": "Voz clonada",
+            "voice_mode": "clonado", "voice_authorized": True,
+        })
+        self.assertEqual(consented.voice_mode, "clonado")
+
+    def test_recorded_video_job_requires_explicit_voice_authorization(self) -> None:
+        payload = {
+            "channel": "Finanças Explicadas", "topic": "Juros no parcelamento",
+            "voice_authorized": True,
+        }
+        self.assertTrue(RecordedVideoJobCreate.model_validate(payload).voice_authorized)
+        with self.assertRaises(ValidationError):
+            RecordedVideoJobCreate.model_validate({key: value for key, value in payload.items()
+                                                   if key != "voice_authorized"})
 
 
 if __name__ == "__main__":

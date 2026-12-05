@@ -66,6 +66,12 @@ class PanelApiTests(unittest.TestCase):
         self.assertIn("Copiar descrição + fontes", home.text)
         self.assertIn("Tentar novamente", home.text)
         self.assertIn("if(changed)renderItems()", home.text)
+        self.assertIn('option value="gravado"', home.text)
+        self.assertIn('id="recording-controls"', home.text)
+        self.assertIn('id="recording-preview"', home.text)
+        self.assertIn('id="record-cancel"', home.text)
+        self.assertIn('id="voice-authorized"', home.text)
+        self.assertIn("/api/videos/recorded", home.text)
 
         listing = self.client.get("/api/library")
         self.assertEqual(listing.status_code, 200, listing.text)
